@@ -644,10 +644,11 @@ const STORAGE_SHIM = `<script>(function(){function mem(){var d=Object.create(nul
 const RTC_SHIM = `<script>(function(){['RTCPeerConnection','webkitRTCPeerConnection','RTCDataChannel','RTCSessionDescription','RTCIceCandidate'].forEach(function(n){try{Object.defineProperty(window,n,{get:function(){return undefined},set:function(){},configurable:false,enumerable:false})}catch(e){try{delete window[n]}catch(e){}}})})()</script>`;
 
 // The sandboxed document for an artifact's start file: policy first, then the storage and WebRTC shims, then the page.
-function artifactPreviewDoc(text, startPath, payload) {
+// prelude: markup put right after the shims, before the page (a Design board's template runtime); '' for none.
+function artifactPreviewDoc(text, startPath, payload, prelude = '') {
   const rest = String(text).replace(/^﻿?\s*<!doctype[^>]*>/i, '');
   return {
-    srcdoc: `<!doctype html><meta http-equiv="Content-Security-Policy" content="${PREVIEW_CSP}">${STORAGE_SHIM}${RTC_SHIM}${inlineArtifact(rest, startPath, payload)}${SIZE_SCRIPT}`,
+    srcdoc: `<!doctype html><meta http-equiv="Content-Security-Policy" content="${PREVIEW_CSP}">${STORAGE_SHIM}${RTC_SHIM}${prelude}${inlineArtifact(rest, startPath, payload)}${SIZE_SCRIPT}`,
     remote: remoteScripts(rest),
   };
 }
@@ -1664,6 +1665,54 @@ function boardFlags(text) {
   return { templated: /\{\{|<sc-|<dc-import/i.test(t), blobs: t.includes('/_blob/') };
 }
 
+// ---- Design boards in claude.ai's template format (v1.26.0) ----
+// A board in the Design format: its markup in <x-dc>, its logic in a data-dc-script, and some template in it.
+// Only these get the template runtime; every other board is previewed exactly as before.
+function isDcBoard(text) {
+  return typeof text === 'string' && text.includes('<x-dc') && text.includes('data-dc-script') && boardFlags(text).templated;
+}
+
+// A board using components the export doesn't have: claude.ai's <dc-import>, or a design system's <x-import>
+// (drawn by its bundle with React, which only claude.ai's runtime provides).
+function dcImports(text) {
+  return typeof text === 'string' && /<(dc|x)-import\b/i.test(text);
+}
+
+// <sc-for> and <sc-if> as <template data-sc="for|if">, inside <x-dc> only: the HTML parser moves an unknown element
+// out of a table before any script sees it, but keeps a <template> where it is, so repeated rows stay rows.
+function dcRewrite(text) {
+  const s = String(text);
+  const start = s.indexOf('<x-dc'), end = s.lastIndexOf('</x-dc>');
+  if (start < 0 || end < start) return s;
+  const mid = s.slice(start, end)
+    .replace(/<sc-(for|if)(?=[\s>])/g, '<template data-sc="$1"')
+    .replace(/<\/sc-(for|if)\s*>/g, '</template>');
+  return s.slice(0, start) + mid + s.slice(end);
+}
+
+// A hole's value: a literal (true, false, null, a number, a quoted string) or a dotted path through own properties.
+// Self-contained: dcRuntime gets it serialized, as its argument.
+function dcLookup(path, scope) {
+  const p = String(path).trim();
+  if (p === 'true') return true;
+  if (p === 'false') return false;
+  if (p === 'null') return null;
+  if (/^-?\d+(\.\d+)?$/.test(p)) return Number(p);
+  if (/^'[^']*'$|^"[^"]*"$/.test(p)) return p.slice(1, -1);
+  let v = scope;
+  for (const k of p.split('.')) {
+    if (v == null || (typeof v !== 'object' && typeof v !== 'function')) return undefined;
+    let owner = v, found = false;
+    while (owner && owner !== Object.prototype && owner !== Function.prototype && owner !== Array.prototype) {
+      if (Object.prototype.hasOwnProperty.call(owner, k)) { found = true; break; }
+      owner = Object.getPrototypeOf(owner);
+    }
+    if (!found && !(Array.isArray(v) && k === 'length')) return undefined;
+    v = v[k];
+  }
+  return v;
+}
+
 // The canvas from canvas.json's text: { width, height, title, boards: [{ name, path, x, y, w, h, title, held }],
 // notes: [{ id, text, x, y, w, fill, heading }], skipped: [{ name, title }] }, shifted so the smallest x and y are 0;
 // null when it isn't a canvas or no board's file is held (held(path) says). Boards: keys of boards naming a
@@ -2163,5 +2212,5 @@ function pageZoom(wrapper, frame, opts = {}) {
 }
 
 if (typeof module === 'object' && module.exports) {
-  module.exports = { partText, artifactShortId, sessionArtifacts, sessionsMaking, markdownParser, splitFences, chainFrom, siblingsOf, leafUnder, switchBranch, parseHash, formatHash, placeholderMark, splitPlaceholders, protectMath, addCitations, beforeCitation, fillPlaceholders, sanitizeHtml, toolInputText, HIGHLIGHT_LIMIT, tameMarkdown, languageOfFile, PREVIEW_CSP, REMOTE_NOTE, inlineSiblings, remoteScripts, previewDoc, resolveArtifactPath, inlineArtifact, artifactPreviewDoc, STORAGE_SHIM, RTC_SHIM, decodeAttr, artifactTabs, relativeTime, parseArtifactHash, chatFileTexts, versionCopyTexts, fileKindGroup, inChatsFiles, alsoInChat, artifactSourceLine, artifactLinkGroups, artifactsEntry, FLAG_NOTES, flagNote, parseInChatsHash, formatInChatsHash, resolveFile, OPENABLE_EXTENSIONS, isAddedId, addedFile, addedForChat, addedTree, filterAdded, fileViews, fileKindLabel, openableHref, buildSearchIndex, searchChats, parseQuery, groupHits, markTerms, chatFiles, countTerms, foldCase, shownText, findPlan, groupChats, linkProjects, RECENT_LIMIT, LIST_PAGE, recentChats, projectList, filterByText, parseListHash, copyText, attachmentNames, uploadName, fileSearchSources, fileHit, downloadName, dataUrlBytes, saveBytes, designCanvas, boardFlags, noteFill, DESIGN_BOARD_MAX, DESIGN_NOTE_MAX, canvasScale, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX, canvasFit, clampPan, panAbout, DESIGN_COORD_MAX, DESIGN_SIZE_MAX, ZOOM_STEPS, PICTURE_MAX_SIDE, clampZoom, stepZoom, wheelFactor, zoomAbout, fitZoom, pictureRange, doubleClickZoom, svgNaturalSize, svgHasScripts, svgAsPicture, svgDataUrl, pageFit, SIZE_SCRIPT, pageZoom };
+  module.exports = { partText, artifactShortId, sessionArtifacts, sessionsMaking, markdownParser, splitFences, chainFrom, siblingsOf, leafUnder, switchBranch, parseHash, formatHash, placeholderMark, splitPlaceholders, protectMath, addCitations, beforeCitation, fillPlaceholders, sanitizeHtml, toolInputText, HIGHLIGHT_LIMIT, tameMarkdown, languageOfFile, PREVIEW_CSP, REMOTE_NOTE, inlineSiblings, remoteScripts, previewDoc, resolveArtifactPath, inlineArtifact, artifactPreviewDoc, STORAGE_SHIM, RTC_SHIM, decodeAttr, artifactTabs, relativeTime, parseArtifactHash, chatFileTexts, versionCopyTexts, fileKindGroup, inChatsFiles, alsoInChat, artifactSourceLine, artifactLinkGroups, artifactsEntry, FLAG_NOTES, flagNote, parseInChatsHash, formatInChatsHash, resolveFile, OPENABLE_EXTENSIONS, isAddedId, addedFile, addedForChat, addedTree, filterAdded, fileViews, fileKindLabel, openableHref, buildSearchIndex, searchChats, parseQuery, groupHits, markTerms, chatFiles, countTerms, foldCase, shownText, findPlan, groupChats, linkProjects, RECENT_LIMIT, LIST_PAGE, recentChats, projectList, filterByText, parseListHash, copyText, attachmentNames, uploadName, fileSearchSources, fileHit, downloadName, dataUrlBytes, saveBytes, designCanvas, boardFlags, isDcBoard, dcImports, dcRewrite, dcLookup, noteFill, DESIGN_BOARD_MAX, DESIGN_NOTE_MAX, canvasScale, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX, canvasFit, clampPan, panAbout, DESIGN_COORD_MAX, DESIGN_SIZE_MAX, ZOOM_STEPS, PICTURE_MAX_SIDE, clampZoom, stepZoom, wheelFactor, zoomAbout, fitZoom, pictureRange, doubleClickZoom, svgNaturalSize, svgHasScripts, svgAsPicture, svgDataUrl, pageFit, SIZE_SCRIPT, pageZoom };
 }
