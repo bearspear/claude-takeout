@@ -43,6 +43,12 @@ const BAD_SCRIPT = page('<p id="p">[{{a}}]</p>', 'class Component extends {');
 const ELEMENT = page('<p id="p">a {{ spin }} b</p><div id="list">{{ many }}</div>', `class Component extends DCLogic { renderVals() { return {
   spin: React.createElement('div', { id: 'sp', className: 'k', style: { width: 28, flex: 'none', borderTopColor: '#79c0ff' } }, 'in', React.createElement('b', null, 'x')),
   many: [React.createElement('i', { key: 1 }, '1'), React.createElement(React.Fragment, null, React.createElement('i', null, '2'), '3')] }; } }`);
+// Inside <svg> the parser makes <template data-sc> an SVG element with no .content (a chart's bars).
+const SVGB = page('<svg width="100" height="20"><sc-for list="{{bars}}" as="b"><rect class="bar" x="{{b.x}}" width="5" height="5"></rect></sc-for>'
+  + '<sc-if value="{{show}}"><circle id="c" r="2"></circle></sc-if></svg><p id="p">{{label}}</p>',
+  "class Component extends DCLogic { renderVals() { return { bars: [{ x: 1 }, { x: 9 }], show: true, label: 'chart' }; } }");
+// A componentDidUpdate that always sets state again: stopped, as React stops it, instead of hanging the frame.
+const LOOP = page('<p id="p">{{n}}</p>', 'class Component extends DCLogic { constructor(p) { super(p); this.state = { n: 0 }; } componentDidMount() { this.setState({ n: 1 }); } componentDidUpdate() { this.setState({ n: this.state.n + 1 }); } renderVals() { return { n: this.state.n }; } }');
 const IMPORT = page('<x-import component-from-global-scope="A.B" label="L"></x-import><p id="p">{{a}}</p>', "class Component extends DCLogic { renderVals() { return { a: 'ok' }; } }");
 
 (async () => {
@@ -107,6 +113,14 @@ const IMPORT = page('<x-import component-from-global-scope="A.B" label="L"></x-i
   const sp = await el.p.$eval('#sp', d => [d.className, d.style.width, d.style.flex, d.style.borderTopColor, d.textContent, d.parentElement.id]).catch(() => null);
   check('a hole can hold a React element', !!sp && sp.join('|') === 'k|28px|0 0 auto|rgb(121, 192, 255)|inx|p' && await text(el.p, '#p') === 'a inx b', JSON.stringify(sp));
   check('a hole can hold a list and a fragment', await text(el.p, '#list') === '123' && el.errors.length === 0, await text(el.p, '#list'));
+
+  const sv = await open(SVGB);
+  const svg = await sv.p.evaluate(() => [document.querySelectorAll('rect.bar').length, [...document.querySelectorAll('rect.bar')].map(r => r.getAttribute('x')).join(), !!document.getElementById('c'), document.getElementById('c') && document.getElementById('c').namespaceURI, (document.getElementById('p') || {}).textContent]).catch(e => String(e));
+  check('sc-for and sc-if inside svg', JSON.stringify(svg) === JSON.stringify([2, '1,9', true, 'http://www.w3.org/2000/svg', 'chart']) && sv.errors.length === 0, JSON.stringify(svg));
+
+  const lp = await Promise.race([open(LOOP), new Promise(r => setTimeout(() => r(null), 5000))]);
+  const n = lp ? await Promise.race([lp.p.evaluate(() => Number(document.getElementById('p').textContent)), new Promise(r => setTimeout(() => r(-1), 2000))]) : -1;
+  check('an endless update loop is stopped, the frame stays alive', n > 0 && n < 200 && lp.consoleErrors.some(m => /too many updates/.test(m)), String(n));
 
   const i = await open(IMPORT);
   check('x-import board still renders the rest', await text(i.p, '#p') === 'ok' && i.errors.length === 0, i.errors.join(' | '));

@@ -1790,7 +1790,8 @@ function dcRuntime(lookup) {
       : el.localName === 'textarea' || el.localName === 'input' ? 'input' : 'change';
   };
 
-  var comp = null, template = null, host = null, pending = null;
+  var comp = null, template = null, host = null, pending = null, burst = 0;
+  var BURST_MAX = 50;
 
   function DCLogic(props) { this.props = props || {}; this.state = {}; }
   DCLogic.prototype.renderVals = function () { return {}; };
@@ -1805,14 +1806,21 @@ function dcRuntime(lookup) {
   function schedule(prevState, cb) {
     if (pending) { if (typeof cb === 'function') pending.cbs.push(cb); return; }
     pending = { prevState: prevState, cbs: typeof cb === 'function' ? [cb] : [] };
+    // Updates that keep causing updates (a componentDidUpdate that always sets state) stop after BURST_MAX renders
+    // in one turn, as React stops them, instead of hanging the frame; the count starts again on the next task.
+    if (burst === 0) setTimeout(function () { burst = 0; }, 0);
     Promise.resolve().then(function () {
       var p = pending; pending = null;
       if (!comp) return;
+      if (++burst > BURST_MAX) { if (burst === BURST_MAX + 1) log('too many updates in a row; stopped', null); return; }
       render();
       if (typeof comp.componentDidUpdate === 'function') { try { comp.componentDidUpdate(comp.props, p.prevState); } catch (e) { log('componentDidUpdate', e); } }
       p.cbs.forEach(function (f) { try { f(); } catch (e) { log('setState callback', e); } });
     });
   }
+
+  // A template's children: its content, or inside <svg> (where the parser makes it an SVG element) its own children.
+  function kidsOf(n) { return n.content ? n.content.childNodes : n.childNodes; }
 
   function build(nodes, scope, out) {
     for (var i = 0; i < nodes.length; i++) {
@@ -1826,12 +1834,13 @@ function dcRuntime(lookup) {
         var m = ONE.exec(n.getAttribute('list') || '');
         var list = m ? lookup(m[1], scope) : null;
         var as = n.getAttribute('as') || 'item';
-        if (Array.isArray(list)) list.forEach(function (item) { var child = Object.create(scope); child[as] = item; build(n.content.childNodes, child, out); });
+        var each = kidsOf(n);
+        if (Array.isArray(list)) list.forEach(function (item) { var child = Object.create(scope); child[as] = item; build(each, child, out); });
         continue;
       }
       if (sc === 'if') {
         var c = ONE.exec(n.getAttribute('value') || '');
-        if (c && lookup(c[1], scope)) build(n.content.childNodes, scope, out);
+        if (c && lookup(c[1], scope)) build(kidsOf(n), scope, out);
         continue;
       }
       out.push(element(n, scope));
@@ -1941,7 +1950,7 @@ function dcRuntime(lookup) {
     var vals = {};
     try { vals = comp.renderVals() || {}; } catch (e) { log('renderVals', e); vals = {}; }
     var scope = Object.assign(Object.create(null), comp.props, vals);
-    patch(host, build(template.content.childNodes, scope, []));
+    try { patch(host, build(template.content.childNodes, scope, [])); } catch (e) { log('render', e); }
   }
 
   function start() {
