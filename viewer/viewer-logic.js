@@ -1679,15 +1679,19 @@ function dcImports(text) {
 }
 
 // <sc-for> and <sc-if> as <template data-sc="for|if">, inside <x-dc> only: the HTML parser moves an unknown element
-// out of a table before any script sees it, but keeps a <template> where it is, so repeated rows stay rows.
+// out of a table before any script sees it, but keeps a <template> where it is, so repeated rows stay rows. The
+// whole content goes in a <template data-dc-root>, so until the runtime renders it nothing in it is live: no image
+// loads "{{x}}", no on… attribute compiles. The first </x-dc> ends it, as the parser would.
 function dcRewrite(text) {
   const s = String(text);
-  const start = s.indexOf('<x-dc'), end = s.lastIndexOf('</x-dc>');
-  if (start < 0 || end < start) return s;
-  const mid = s.slice(start, end)
+  const start = s.indexOf('<x-dc');
+  const open = start < 0 ? -1 : s.indexOf('>', start);
+  const end = open < 0 ? -1 : s.indexOf('</x-dc>', open);
+  if (end < 0) return s;
+  const mid = s.slice(open + 1, end)
     .replace(/<sc-(for|if)(?=[\s>])/g, '<template data-sc="$1"')
     .replace(/<\/sc-(for|if)\s*>/g, '</template>');
-  return s.slice(0, start) + mid + s.slice(end);
+  return s.slice(0, open + 1) + '<template data-dc-root>' + mid + '</template>' + s.slice(end);
 }
 
 // A hole's value: a literal (true, false, null, a number, a quoted string) or a dotted path through own properties.
@@ -1729,6 +1733,8 @@ function dcRuntime(lookup) {
     onmouseenter: 'mouseenter', onmouseleave: 'mouseleave', onfocus: 'focus', onblur: 'blur', onsubmit: 'submit',
     ondoubleclick: 'dblclick', ondblclick: 'dblclick', onpointerdown: 'pointerdown', onpointerup: 'pointerup' };
   var SVG = 'http://www.w3.org/2000/svg';
+  // Any React-style on… name: the known ones mapped (onDoubleClick is dblclick), the rest its DOM event (onWheel).
+  var eventType = function (name) { return EVENTS[name] || name.slice(2); };
   var log = function (what, e) { try { console.error('[design board] ' + what, e); } catch (x) { /* none */ } };
   var str = function (v) { return v == null || v === false || typeof v === 'function' ? '' : String(v); };
   var fill = function (text, scope) { return text.replace(HOLE, function (m, p) { return str(lookup(p, scope)); }); };
@@ -1766,11 +1772,12 @@ function dcRuntime(lookup) {
     var svg = inSvg || v.type === 'svg';
     var el = svg && SVG_TAGS.test(v.type) ? document.createElementNS(SVG, v.type) : document.createElement(v.type);
     el.__dcOn = {}; el.__dcProps = {};
+    var change = null;
     Object.keys(props).forEach(function (k) {
       var val = props[k];
       if (k === 'children' || k === 'key' || k === 'ref' || k === 'dangerouslySetInnerHTML') return;
       var m = /^on([A-Z][a-zA-Z]*)$/.exec(k);
-      if (m) { if (typeof val === 'function') el.__dcOn[EVENTS['on' + m[1].toLowerCase()] || m[1].toLowerCase()] = val; return; }
+      if (m) { if (typeof val === 'function') { if (m[1] === 'Change') change = val; else el.__dcOn[eventType('on' + m[1].toLowerCase())] = val; } return; }
       var name = k === 'className' ? 'class' : k === 'htmlFor' ? 'for' : k;
       try {
         if (name === 'style' && val && typeof val === 'object') el.setAttribute('style', cssText(val));
@@ -1779,6 +1786,7 @@ function dcRuntime(lookup) {
         else if (val != null && val !== false && typeof val !== 'function' && typeof val !== 'object') el.setAttribute(name, String(val));
       } catch (e) { log('attribute ' + name, e); }
     });
+    onChange(el, change);
     reactNodes(kids, [], svg).forEach(function (k) { el.appendChild(k); });
     out.push(el);
     return out;
@@ -1790,7 +1798,7 @@ function dcRuntime(lookup) {
       : el.localName === 'textarea' || el.localName === 'input' ? 'input' : 'change';
   };
 
-  var comp = null, template = null, host = null, pending = null, burst = 0;
+  var comp = null, template = null, host = null, pending = null, burst = 0, heads = [];
   var BURST_MAX = 50;
 
   function DCLogic(props) { this.props = props || {}; this.state = {}; }
@@ -1872,9 +1880,9 @@ function dcRuntime(lookup) {
     for (var i = 0; i < n.attributes.length; i++) {
       var a = n.attributes[i], name = a.name.toLowerCase(), one = ONE.exec(a.value);
       if (name.indexOf('hint-placeholder') === 0) continue;
-      if (EVENTS[name]) {
+      if (/^on[a-z]+$/.test(name)) {
         var f = one ? lookup(one[1], scope) : null;
-        if (typeof f === 'function') { if (name === 'onchange') change = f; else el.__dcOn[EVENTS[name]] = f; }
+        if (typeof f === 'function') { if (name === 'onchange') change = f; else el.__dcOn[eventType(name)] = f; }
         continue;
       }
       var v = one ? lookup(one[1], scope) : fill(a.value, scope);
@@ -1895,11 +1903,13 @@ function dcRuntime(lookup) {
         }
       } catch (e) { log('attribute ' + a.name, e); }
     }
-    if (change) { var t = changeType(el); el.__dcOn[t] = el.__dcOn[t] && t === 'input' ? both(el.__dcOn[t], change) : change; }
+    onChange(el, change);
     build(tag === 'template' ? n.content.childNodes : n.childNodes, scope, []).forEach(function (k) { el.appendChild(k); });
     return el;
   }
   function both(f, g) { return function (e) { f(e); g(e); }; }
+  // React's onChange on el, by its kind (changeType), after any onInput it has.
+  function onChange(el, f) { if (!f) return; var t = changeType(el); el.__dcOn[t] = el.__dcOn[t] && t === 'input' ? both(el.__dcOn[t], f) : f; }
 
   function syncEvents(live, fresh) {
     live.__dcOn = fresh.__dcOn || {};
@@ -1951,16 +1961,26 @@ function dcRuntime(lookup) {
     try { vals = comp.renderVals() || {}; } catch (e) { log('renderVals', e); vals = {}; }
     var scope = Object.assign(Object.create(null), comp.props, vals);
     try { patch(host, build(template.content.childNodes, scope, [])); } catch (e) { log('render', e); }
+    heads.forEach(function (h) { var v = fill(h.text, scope); if (h.node.nodeValue !== v) h.node.nodeValue = v; });
   }
 
   function start() {
     host = document.querySelector('x-dc');
     if (!host) return;
-    var helmets = host.querySelectorAll('helmet');
-    for (var h = 0; h < helmets.length; h++) while (helmets[h].firstChild) document.head.appendChild(helmets[h].firstChild);
-    // The markup moves into an inert template first, so the browser never runs its on…="{{fn}}" attributes.
+    // The markup is in dcRewrite's inert <template data-dc-root>; anything else in <x-dc> moves into one too.
     template = document.createElement('template');
-    while (host.firstChild) template.content.appendChild(host.firstChild);
+    while (host.firstChild) {
+      var f = host.firstChild;
+      if (f.nodeType === 1 && f.localName === 'template' && f.hasAttribute('data-dc-root')) { template.content.appendChild(f.content); host.removeChild(f); }
+      else template.content.appendChild(f);
+    }
+    // <helmet> goes to <head>; a hole in its text (a <title>) is filled on every render.
+    var helmets = template.content.querySelectorAll('helmet');
+    for (var h = 0; h < helmets.length; h++) {
+      var walk = document.createTreeWalker(helmets[h], NodeFilter.SHOW_TEXT);
+      for (var t; (t = walk.nextNode());) if (t.nodeValue.indexOf('{{') >= 0) heads.push({ node: t, text: t.nodeValue });
+      while (helmets[h].firstChild) document.head.appendChild(document.adoptNode(helmets[h].firstChild));
+    }
     var script = document.querySelector('script[type="text/x-dc"][data-dc-script]');
     var props = {};
     try {

@@ -49,6 +49,13 @@ const SVGB = page('<svg width="100" height="20"><sc-for list="{{bars}}" as="b"><
   "class Component extends DCLogic { renderVals() { return { bars: [{ x: 1 }, { x: 9 }], show: true, label: 'chart' }; } }");
 // A componentDidUpdate that always sets state again: stopped, as React stops it, instead of hanging the frame.
 const LOOP = page('<p id="p">{{n}}</p>', 'class Component extends DCLogic { constructor(p) { super(p); this.state = { n: 0 }; } componentDidMount() { this.setState({ n: 1 }); } componentDidUpdate() { this.setState({ n: this.state.n + 1 }); } renderVals() { return { n: this.state.n }; } }');
+// Before the runtime starts the markup is inert: no live <img src="{{x}}"> (a refused load in the console), no element
+// a page script could see. Also: any React-style on… event, a createElement input's per-keystroke onChange, <helmet> holes.
+const INERT = page('<img id="im" src="{{pic}}"><p id="p" onMouseDown="{{down}}" onWheel="{{wheel}}">{{n}}</p>',
+  "class Component extends DCLogic { constructor(p) { super(p); this.state = { n: 0 }; } renderVals() { return { pic: 'data:image/gif;base64,R0lGODlhAQABAAAAACw=', n: this.state.n, down: () => this.setState({ n: this.state.n + 1 }), wheel: () => this.setState({ n: this.state.n + 10 }) }; } }")
+  .replace('</x-dc>', '</x-dc><script>window.__liveImgs = document.querySelectorAll("x-dc img").length;</script>');
+const RINPUT = page('<helmet><title>{{t}}</title></helmet><div id="h">{{ box }}</div><span id="echo">{{v}}</span>',
+  "class Component extends DCLogic { constructor(p) { super(p); this.state = { v: '' }; } renderVals() { return { t: 'T:' + this.state.v, v: this.state.v, box: React.createElement('input', { id: 'ri', value: this.state.v, onChange: e => this.setState({ v: e.target.value }) }) }; } }");
 const IMPORT = page('<x-import component-from-global-scope="A.B" label="L"></x-import><p id="p">{{a}}</p>', "class Component extends DCLogic { renderVals() { return { a: 'ok' }; } }");
 
 (async () => {
@@ -121,6 +128,19 @@ const IMPORT = page('<x-import component-from-global-scope="A.B" label="L"></x-i
   const lp = await Promise.race([open(LOOP), new Promise(r => setTimeout(() => r(null), 5000))]);
   const n = lp ? await Promise.race([lp.p.evaluate(() => Number(document.getElementById('p').textContent)), new Promise(r => setTimeout(() => r(-1), 2000))]) : -1;
   check('an endless update loop is stopped, the frame stays alive', n > 0 && n < 200 && lp.consoleErrors.some(m => /too many updates/.test(m)), String(n));
+
+  const iv = await open(INERT);
+  check('markup inert before the runtime', await iv.p.evaluate(() => window.__liveImgs) === 0 && !iv.consoleErrors.some(m => /Refused|Failed to load/.test(m)), JSON.stringify([await iv.p.evaluate(() => window.__liveImgs), iv.consoleErrors]));
+  await iv.p.dispatchEvent('#p', 'mousedown'); await iv.p.dispatchEvent('#p', 'wheel');
+  await iv.p.waitForTimeout(50);
+  check('any React-style event (onMouseDown, onWheel)', await text(iv.p, '#p') === '11', await text(iv.p, '#p'));
+
+  const ri = await open(RINPUT);
+  await ri.p.click('#ri');
+  const rEcho = [];
+  for (const k of 'ab') { await ri.p.keyboard.type(k); rEcho.push(await text(ri.p, '#echo')); }
+  check('createElement input onChange per keystroke', rEcho.join('|') === 'a|ab', rEcho.join('|'));
+  check('helmet holes filled', await ri.p.title() === 'T:ab', await ri.p.title());
 
   const i = await open(IMPORT);
   check('x-import board still renders the rest', await text(i.p, '#p') === 'ok' && i.errors.length === 0, i.errors.join(' | '));

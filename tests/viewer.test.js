@@ -2225,12 +2225,17 @@ test('dcRewrite turns sc-for and sc-if into templates inside x-dc only', () => {
   const src = '<head><sc-if></sc-if></head><x-dc><table><tbody><sc-for list="{{rows}}" as="r"><tr><td>{{r.n}}</td></tr></sc-for></tbody></table>'
     + '<sc-if value="{{a}}"><sc-for list="{{b}}" as="x">{{x}}</sc-for></sc-if></x-dc><script data-dc-script>const s = "<sc-for>";</script>';
   const out = dcRewrite(src);
-  assert.ok(out.startsWith('<head><sc-if></sc-if></head><x-dc>'));
+  assert.ok(out.startsWith('<head><sc-if></sc-if></head><x-dc><template data-dc-root><table>'));
   assert.ok(out.includes('<tbody><template data-sc="for" list="{{rows}}" as="r"><tr>'));
-  assert.ok(out.includes('<template data-sc="if" value="{{a}}"><template data-sc="for" list="{{b}}" as="x">{{x}}</template></template></x-dc>'));
+  assert.ok(out.includes('<template data-sc="if" value="{{a}}"><template data-sc="for" list="{{b}}" as="x">{{x}}</template></template></template></x-dc>'));
   assert.ok(out.endsWith('<script data-dc-script>const s = "<sc-for>";</script>'));
   assert.ok(!/<\/?sc-(for|if)\b/.test(out.slice(out.indexOf('<x-dc>'), out.indexOf('</x-dc>'))));
   assert.strictEqual(dcRewrite('<p>no x-dc {{a}}</p>'), '<p>no x-dc {{a}}</p>');
+});
+
+test('dcRewrite makes x-dc content inert and stops at the first </x-dc>', () => {
+  const out = dcRewrite('<x-dc a="1"><img src="{{p}}"></x-dc><script data-dc-script>"</x-dc><sc-for>"</script>');
+  assert.strictEqual(out, '<x-dc a="1"><template data-dc-root><img src="{{p}}"></template></x-dc><script data-dc-script>"</x-dc><sc-for>"</script>');
 });
 
 test('dcLookup reads dotted paths and literals', () => {
