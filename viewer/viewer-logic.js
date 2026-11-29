@@ -1713,6 +1713,215 @@ function dcLookup(path, scope) {
   return v;
 }
 
+// The template runtime, in place of claude.ai's support.js (never in an export). Runs only inside a board's own
+// sandboxed preview frame, serialized there by DC_PRELUDE with dcLookup as lookup, so it refers to nothing outside
+// itself. It reads the board's <x-dc> markup (sc-for/sc-if already <template data-sc> by dcRewrite) and its
+// `class Component extends DCLogic`, fills holes, repeats lists, applies conditions, puts <helmet> in <head>, wires
+// React-style events and re-renders on setState, patching the page in place so focus and caret survive. A hole with
+// no value is empty; code that throws is logged and rendered with what is left, never with {{ }} showing.
+function dcRuntime(lookup) {
+  'use strict';
+  var HOLE = /\{\{\s*([^}]*?)\s*\}\}/g;
+  var ONE = /^\s*\{\{\s*([^}]*?)\s*\}\}\s*$/;
+  var BOOL = { checked: 'checked', disabled: 'disabled', selected: 'selected', hidden: 'hidden', readonly: 'readOnly',
+    required: 'required', multiple: 'multiple', open: 'open', autofocus: 'autofocus' };
+  var EVENTS = { onclick: 'click', oninput: 'input', onkeydown: 'keydown', onkeyup: 'keyup', onchange: 'change',
+    onmouseenter: 'mouseenter', onmouseleave: 'mouseleave', onfocus: 'focus', onblur: 'blur', onsubmit: 'submit',
+    ondoubleclick: 'dblclick', ondblclick: 'dblclick', onpointerdown: 'pointerdown', onpointerup: 'pointerup' };
+  var SVG = 'http://www.w3.org/2000/svg';
+  var log = function (what, e) { try { console.error('[design board] ' + what, e); } catch (x) { /* none */ } };
+  var str = function (v) { return v == null || v === false || typeof v === 'function' ? '' : String(v); };
+  var fill = function (text, scope) { return text.replace(HOLE, function (m, p) { return str(lookup(p, scope)); }); };
+  var cssText = function (o) {
+    return Object.keys(o).map(function (k) { return k.replace(/[A-Z]/g, function (c) { return '-' + c.toLowerCase(); }) + ':' + str(o[k]); }).join(';');
+  };
+  // React's onChange: every edit of a text field, the DOM's change for a checkbox, radio, select or file.
+  var changeType = function (el) {
+    var t = el.localName === 'input' ? String(el.type || '').toLowerCase() : '';
+    return el.localName === 'select' || t === 'checkbox' || t === 'radio' || t === 'file' ? 'change'
+      : el.localName === 'textarea' || el.localName === 'input' ? 'input' : 'change';
+  };
+
+  var comp = null, template = null, host = null, pending = null;
+
+  function DCLogic(props) { this.props = props || {}; this.state = {}; }
+  DCLogic.prototype.renderVals = function () { return {}; };
+  DCLogic.prototype.setState = function (patch, cb) {
+    var prev = this.state;
+    var next = typeof patch === 'function' ? patch(this.state, this.props) : patch;
+    this.state = Object.assign({}, this.state, next || {});
+    schedule(prev, cb);
+  };
+  DCLogic.prototype.forceUpdate = function (cb) { schedule(this.state, cb); };
+
+  function schedule(prevState, cb) {
+    if (pending) { if (typeof cb === 'function') pending.cbs.push(cb); return; }
+    pending = { prevState: prevState, cbs: typeof cb === 'function' ? [cb] : [] };
+    Promise.resolve().then(function () {
+      var p = pending; pending = null;
+      if (!comp) return;
+      render();
+      if (typeof comp.componentDidUpdate === 'function') { try { comp.componentDidUpdate(comp.props, p.prevState); } catch (e) { log('componentDidUpdate', e); } }
+      p.cbs.forEach(function (f) { try { f(); } catch (e) { log('setState callback', e); } });
+    });
+  }
+
+  function build(nodes, scope, out) {
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (n.nodeType === 3) { out.push(document.createTextNode(fill(n.nodeValue, scope))); continue; }
+      if (n.nodeType !== 1) continue;
+      var tag = n.localName;
+      if (tag === 'helmet') continue;
+      var sc = tag === 'template' ? n.getAttribute('data-sc') : null;
+      if (sc === 'for') {
+        var m = ONE.exec(n.getAttribute('list') || '');
+        var list = m ? lookup(m[1], scope) : null;
+        var as = n.getAttribute('as') || 'item';
+        if (Array.isArray(list)) list.forEach(function (item) { var child = Object.create(scope); child[as] = item; build(n.content.childNodes, child, out); });
+        continue;
+      }
+      if (sc === 'if') {
+        var c = ONE.exec(n.getAttribute('value') || '');
+        if (c && lookup(c[1], scope)) build(n.content.childNodes, scope, out);
+        continue;
+      }
+      out.push(element(n, scope));
+    }
+    return out;
+  }
+
+  function element(n, scope) {
+    var tag = n.localName;
+    var el = n.namespaceURI === SVG ? document.createElementNS(SVG, tag) : document.createElement(tag);
+    el.__dcOn = {}; el.__dcProps = {};
+    var change = null;
+    for (var i = 0; i < n.attributes.length; i++) {
+      var a = n.attributes[i], name = a.name.toLowerCase(), one = ONE.exec(a.value);
+      if (name.indexOf('hint-placeholder') === 0) continue;
+      if (EVENTS[name]) {
+        var f = one ? lookup(one[1], scope) : null;
+        if (typeof f === 'function') { if (name === 'onchange') change = f; else el.__dcOn[EVENTS[name]] = f; }
+        continue;
+      }
+      var v = one ? lookup(one[1], scope) : fill(a.value, scope);
+      try {
+        if (BOOL[name]) {
+          var on = one ? !!v && v !== 'false' : v !== 'false';
+          if (on) el.setAttribute(a.name, '');
+          el.__dcProps[BOOL[name]] = on;
+        } else if (name === 'value' && (tag === 'input' || tag === 'textarea' || tag === 'select')) {
+          el.__dcProps.value = str(v);
+          if (tag === 'input') el.setAttribute('value', str(v));
+        } else if (/^(aria|data)-/.test(name)) {
+          if (v != null) el.setAttribute(a.name, typeof v === 'boolean' ? String(v) : str(v));
+        } else if (name === 'style' && v && typeof v === 'object') {
+          el.setAttribute('style', cssText(v));
+        } else if (v != null && v !== false) {
+          el.setAttribute(a.name, typeof v === 'function' ? '' : String(v));
+        }
+      } catch (e) { log('attribute ' + a.name, e); }
+    }
+    if (change) { var t = changeType(el); el.__dcOn[t] = el.__dcOn[t] && t === 'input' ? both(el.__dcOn[t], change) : change; }
+    build(tag === 'template' ? n.content.childNodes : n.childNodes, scope, []).forEach(function (k) { el.appendChild(k); });
+    return el;
+  }
+  function both(f, g) { return function (e) { f(e); g(e); }; }
+
+  function syncEvents(live, fresh) {
+    live.__dcOn = fresh.__dcOn || {};
+    if (!live.__dcBound) live.__dcBound = {};
+    Object.keys(live.__dcOn).forEach(function (type) {
+      if (live.__dcBound[type]) return;
+      live.__dcBound[type] = true;
+      live.addEventListener(type, function (e) {
+        var f = live.__dcOn && live.__dcOn[type];
+        if (typeof f === 'function') { try { f(e); } catch (err) { log('handler ' + type, err); } }
+      });
+    });
+  }
+  function syncProps(live, fresh) {
+    var p = fresh.__dcProps || {};
+    Object.keys(p).forEach(function (k) {
+      if (k === 'value') { if (live.value !== p.value) live.value = p.value; }
+      else if (k in live && live[k] !== p[k]) live[k] = p[k];
+    });
+  }
+  function wire(el) {
+    syncEvents(el, el);
+    for (var i = 0; i < el.children.length; i++) wire(el.children[i]);
+    syncProps(el, el);
+  }
+  // Live children made to match fresh ones by position, keeping a node where the tag matches (focus, caret, scroll).
+  function patch(parent, fresh) {
+    var live = Array.prototype.slice.call(parent.childNodes);
+    fresh.forEach(function (f, i) {
+      var l = live[i];
+      if (!l) { parent.appendChild(f); if (f.nodeType === 1) wire(f); return; }
+      if (l.nodeType === 3 && f.nodeType === 3) { if (l.nodeValue !== f.nodeValue) l.nodeValue = f.nodeValue; return; }
+      if (l.nodeType === 1 && f.nodeType === 1 && l.localName === f.localName && l.namespaceURI === f.namespaceURI) {
+        Array.prototype.slice.call(l.attributes).forEach(function (a) { if (!f.hasAttribute(a.name)) l.removeAttribute(a.name); });
+        Array.prototype.slice.call(f.attributes).forEach(function (a) { if (l.getAttribute(a.name) !== a.value) l.setAttribute(a.name, a.value); });
+        syncEvents(l, f);
+        patch(l, Array.prototype.slice.call(f.childNodes));
+        syncProps(l, f);
+        return;
+      }
+      parent.replaceChild(f, l);
+      if (f.nodeType === 1) wire(f);
+    });
+    for (var j = live.length - 1; j >= fresh.length; j--) parent.removeChild(live[j]);
+  }
+
+  function render() {
+    var vals = {};
+    try { vals = comp.renderVals() || {}; } catch (e) { log('renderVals', e); vals = {}; }
+    var scope = Object.assign(Object.create(null), comp.props, vals);
+    patch(host, build(template.content.childNodes, scope, []));
+  }
+
+  function start() {
+    host = document.querySelector('x-dc');
+    if (!host) return;
+    var helmets = host.querySelectorAll('helmet');
+    for (var h = 0; h < helmets.length; h++) while (helmets[h].firstChild) document.head.appendChild(helmets[h].firstChild);
+    // The markup moves into an inert template first, so the browser never runs its on…="{{fn}}" attributes.
+    template = document.createElement('template');
+    while (host.firstChild) template.content.appendChild(host.firstChild);
+    var script = document.querySelector('script[type="text/x-dc"][data-dc-script]');
+    var props = {};
+    try {
+      var spec = JSON.parse((script && script.getAttribute('data-props')) || '{}');
+      Object.keys(spec || {}).forEach(function (k) { var v = spec[k]; if (k.charAt(0) !== '$' && v && typeof v === 'object' && 'default' in v) props[k] = v.default; });
+    } catch (e) { log('data-props', e); }
+    var Component = DCLogic;
+    try {
+      Component = new Function('DCLogic', (script ? script.textContent : '') + '\n;return typeof Component === "function" ? Component : DCLogic;')(DCLogic);
+    } catch (e) { log('component', e); Component = DCLogic; }
+    try { comp = new Component(props); } catch (e) { log('constructor', e); comp = new DCLogic(props); }
+    if (!comp.props) comp.props = props;
+    if (!comp.state || typeof comp.state !== 'object') comp.state = {};
+    if (typeof comp.renderVals !== 'function') comp.renderVals = DCLogic.prototype.renderVals;
+    render();
+    host.style.display = 'contents';
+    host.style.visibility = 'visible';
+    if (typeof comp.componentDidMount === 'function') { try { comp.componentDidMount(); } catch (e) { log('componentDidMount', e); } }
+    window.addEventListener('pagehide', function () {
+      if (comp && typeof comp.componentWillUnmount === 'function') { try { comp.componentWillUnmount(); } catch (e) { log('componentWillUnmount', e); } }
+    });
+  }
+  var go = function () { try { start(); } catch (e) { log('start', e); } };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go); else go();
+}
+
+// What a Design board's preview gets after the shims: <x-dc> hidden until its first render, and the runtime.
+const DC_PRELUDE = `<style>x-dc{visibility:hidden}</style><script>(${dcRuntime})(${dcLookup});</script>`;
+
+// A Design-format board's sandboxed document (isDcBoard): the page with sc-for/sc-if rewritten, and the runtime.
+function dcBoardDoc(text, startPath, payload) {
+  return artifactPreviewDoc(dcRewrite(text), startPath, payload, DC_PRELUDE).srcdoc;
+}
+
 // The canvas from canvas.json's text: { width, height, title, boards: [{ name, path, x, y, w, h, title, held }],
 // notes: [{ id, text, x, y, w, fill, heading }], skipped: [{ name, title }] }, shifted so the smallest x and y are 0;
 // null when it isn't a canvas or no board's file is held (held(path) says). Boards: keys of boards naming a
@@ -2212,5 +2421,5 @@ function pageZoom(wrapper, frame, opts = {}) {
 }
 
 if (typeof module === 'object' && module.exports) {
-  module.exports = { partText, artifactShortId, sessionArtifacts, sessionsMaking, markdownParser, splitFences, chainFrom, siblingsOf, leafUnder, switchBranch, parseHash, formatHash, placeholderMark, splitPlaceholders, protectMath, addCitations, beforeCitation, fillPlaceholders, sanitizeHtml, toolInputText, HIGHLIGHT_LIMIT, tameMarkdown, languageOfFile, PREVIEW_CSP, REMOTE_NOTE, inlineSiblings, remoteScripts, previewDoc, resolveArtifactPath, inlineArtifact, artifactPreviewDoc, STORAGE_SHIM, RTC_SHIM, decodeAttr, artifactTabs, relativeTime, parseArtifactHash, chatFileTexts, versionCopyTexts, fileKindGroup, inChatsFiles, alsoInChat, artifactSourceLine, artifactLinkGroups, artifactsEntry, FLAG_NOTES, flagNote, parseInChatsHash, formatInChatsHash, resolveFile, OPENABLE_EXTENSIONS, isAddedId, addedFile, addedForChat, addedTree, filterAdded, fileViews, fileKindLabel, openableHref, buildSearchIndex, searchChats, parseQuery, groupHits, markTerms, chatFiles, countTerms, foldCase, shownText, findPlan, groupChats, linkProjects, RECENT_LIMIT, LIST_PAGE, recentChats, projectList, filterByText, parseListHash, copyText, attachmentNames, uploadName, fileSearchSources, fileHit, downloadName, dataUrlBytes, saveBytes, designCanvas, boardFlags, isDcBoard, dcImports, dcRewrite, dcLookup, noteFill, DESIGN_BOARD_MAX, DESIGN_NOTE_MAX, canvasScale, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX, canvasFit, clampPan, panAbout, DESIGN_COORD_MAX, DESIGN_SIZE_MAX, ZOOM_STEPS, PICTURE_MAX_SIDE, clampZoom, stepZoom, wheelFactor, zoomAbout, fitZoom, pictureRange, doubleClickZoom, svgNaturalSize, svgHasScripts, svgAsPicture, svgDataUrl, pageFit, SIZE_SCRIPT, pageZoom };
+  module.exports = { partText, artifactShortId, sessionArtifacts, sessionsMaking, markdownParser, splitFences, chainFrom, siblingsOf, leafUnder, switchBranch, parseHash, formatHash, placeholderMark, splitPlaceholders, protectMath, addCitations, beforeCitation, fillPlaceholders, sanitizeHtml, toolInputText, HIGHLIGHT_LIMIT, tameMarkdown, languageOfFile, PREVIEW_CSP, REMOTE_NOTE, inlineSiblings, remoteScripts, previewDoc, resolveArtifactPath, inlineArtifact, artifactPreviewDoc, STORAGE_SHIM, RTC_SHIM, decodeAttr, artifactTabs, relativeTime, parseArtifactHash, chatFileTexts, versionCopyTexts, fileKindGroup, inChatsFiles, alsoInChat, artifactSourceLine, artifactLinkGroups, artifactsEntry, FLAG_NOTES, flagNote, parseInChatsHash, formatInChatsHash, resolveFile, OPENABLE_EXTENSIONS, isAddedId, addedFile, addedForChat, addedTree, filterAdded, fileViews, fileKindLabel, openableHref, buildSearchIndex, searchChats, parseQuery, groupHits, markTerms, chatFiles, countTerms, foldCase, shownText, findPlan, groupChats, linkProjects, RECENT_LIMIT, LIST_PAGE, recentChats, projectList, filterByText, parseListHash, copyText, attachmentNames, uploadName, fileSearchSources, fileHit, downloadName, dataUrlBytes, saveBytes, designCanvas, boardFlags, isDcBoard, dcImports, dcRewrite, dcLookup, dcRuntime, DC_PRELUDE, dcBoardDoc, noteFill, DESIGN_BOARD_MAX, DESIGN_NOTE_MAX, canvasScale, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX, canvasFit, clampPan, panAbout, DESIGN_COORD_MAX, DESIGN_SIZE_MAX, ZOOM_STEPS, PICTURE_MAX_SIDE, clampZoom, stepZoom, wheelFactor, zoomAbout, fitZoom, pictureRange, doubleClickZoom, svgNaturalSize, svgHasScripts, svgAsPicture, svgDataUrl, pageFit, SIZE_SCRIPT, pageZoom };
 }

@@ -1,0 +1,108 @@
+// The Design template runtime (v1.26.0) in Chromium: a synthetic board in claude.ai's Design format, built with
+// dcBoardDoc as the canvas builds it, renders its holes, lists (in a table too), conditions and <helmet> styles,
+// and runs: clicks, a checkbox, a textarea that keeps focus and caret, a timer, mount and update hooks, props from
+// data-props (plain and entity-encoded). A board whose code throws, or can't compile, shows no {{ }}; a board with a
+// design-system import still renders the rest. No request, no page error.
+// Run: PW=<playwright-core> CHROME_EXE=<chrome> node tests/e2e/dc-runtime.e2e.js
+const { chromium } = require(process.env.PW);
+const { dcBoardDoc } = require('../../viewer/viewer-logic.js');
+
+const PROPS = '{"theme":{"editor":"enum","options":["dark","light"],"default":"dark"},"$preview":{"width":300,"height":200}}';
+const enc = s => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+const page = (markup, script, props = "'{}'") => '<!doctype html><html><head><meta charset="utf-8"><script src="./support.js"></script></head><body>'
+  + `<x-dc>${markup}</x-dc><script type="text/x-dc" data-dc-script data-props=${props}>${script}</script></body></html>`;
+
+const MARKUP = '<helmet><style>.mark{color:rgb(1,2,3)}</style></helmet>'
+  + '<p id="t" class="mark" title="{{ title }}">{{ title }} / {{ nested.deep }}</p>'
+  + '<table><tbody><sc-for list="{{rows}}" as="r"><tr><td>{{r.n}}</td><sc-for list="{{r.tags}}" as="g"><td class="tag">{{g}}</td></sc-for></tr></sc-for></tbody></table>'
+  + '<sc-if value="{{show}}"><b id="shown">yes</b></sc-if><sc-if value="{{hide}}"><b id="hidden">no</b></sc-if>'
+  + '<button id="inc" onClick="{{inc}}">{{count}}</button><button id="pop" onClick="{{pop}}">pop</button>'
+  + '<button id="tog" aria-pressed="{{on}}" onClick="{{toggle}}">t</button>'
+  + '<input id="cb" type="checkbox" checked="{{on}}" onChange="{{toggle}}">'
+  + '<textarea id="ta" value="{{text}}" onChange="{{typed}}"></textarea><span id="echo">{{text}}</span>'
+  + '<input id="ro" readOnly="{{on}}">'
+  + '<span id="timer">{{tick}}</span><span id="theme">{{theme}}</span>';
+const SCRIPT = `class Component extends DCLogic {
+  constructor(p) { super(p); this.state = { count: 0, rows: [{ n: 1, tags: ['a', 'b'] }, { n: 2, tags: [] }, { n: 3, tags: ['c'] }], on: false, text: '', tick: 0, mounted: 0 }; }
+  componentDidMount() { this.setState({ mounted: 1 }); setTimeout(() => this.setState({ tick: 1 }), 50); }
+  componentDidUpdate() { window.__updated = (window.__updated || 0) + 1; }
+  renderVals() {
+    const s = this.state;
+    return { title: 'Hello', nested: { deep: 'D' }, show: true, hide: false, rows: s.rows, count: s.count, on: s.on, text: s.text, tick: s.tick, theme: this.props.theme,
+      inc: () => this.setState({ count: this.state.count + 1 }),
+      pop: () => this.setState({ rows: this.state.rows.slice(0, -1) }),
+      toggle: () => this.setState({ on: !this.state.on }),
+      typed: e => this.setState({ text: e.target.value }) };
+  }
+}`;
+const BOARD = page(MARKUP, SCRIPT, `'${PROPS}'`);
+const BOARD_ENC = page('<span id="theme">{{theme}}</span>', 'class Component extends DCLogic { renderVals() { return { theme: this.props.theme }; } }', `"${enc(PROPS)}"`);
+const THROWS = page('<p id="p">{{a}} and <sc-for list="{{l}}" as="i">{{i}}</sc-for></p>', "class Component extends DCLogic { renderVals() { throw new Error('x'); } }");
+const BAD_SCRIPT = page('<p id="p">[{{a}}]</p>', 'class Component extends {');
+const IMPORT = page('<x-import component-from-global-scope="A.B" label="L"></x-import><p id="p">{{a}}</p>', "class Component extends DCLogic { renderVals() { return { a: 'ok' }; } }");
+
+(async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_EXE });
+  let failed = 0, requests = 0;
+  const check = (n, ok, x = '') => { if (!ok) failed++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${n} ${ok ? '' : x}`); };
+  async function open(html) {
+    const p = await browser.newPage({ viewport: { width: 600, height: 500 } });
+    const errors = [], consoleErrors = [];
+    p.on('pageerror', e => errors.push(e.message));
+    p.on('console', m => { if (m.type() === 'error') consoleErrors.push(m.text()); });
+    await p.route('**/*', r => { requests++; r.abort(); });
+    await p.setContent(dcBoardDoc(html, 'project/T.dc.html', {}));
+    await p.waitForTimeout(100);
+    return { p, errors, consoleErrors };
+  }
+  const text = (p, sel) => p.$eval(sel, e => e.textContent);
+
+  const { p, errors } = await open(BOARD);
+  check('no raw holes', !(await p.evaluate(() => document.body.innerText)).includes('{{'));
+  check('holes in text and attributes', await text(p, '#t') === 'Hello / D' && await p.getAttribute('#t', 'title') === 'Hello', await text(p, '#t'));
+  check('helmet style applies', await p.$eval('#t', e => getComputedStyle(e).color) === 'rgb(1, 2, 3)');
+  const rows = await p.$$eval('tbody tr', trs => trs.map(tr => [...tr.cells].map(c => c.textContent).join(',')));
+  check('table keeps its rows', rows.length === 3 && rows[0] === '1,a,b' && (await p.$$('.tag')).length === 3, JSON.stringify(rows));
+  check('sc-if', !!(await p.$('#shown')) && !(await p.$('#hidden')));
+  await p.click('#inc'); await p.click('#inc');
+  check('click twice counts 2', await text(p, '#inc') === '2', await text(p, '#inc'));
+  await p.click('#pop');
+  check('list shrinks', (await p.$$('tbody tr')).length === 2 && (await p.$$('.tag')).length === 2);
+  const before = await p.getAttribute('#tog', 'aria-pressed');
+  await p.click('#tog');
+  check('aria writes false then true', before === 'false' && await p.getAttribute('#tog', 'aria-pressed') === 'true', `${before}`);
+  const cbOn = await p.$eval('#cb', e => e.checked);
+  check('readOnly follows state', await p.$eval('#ro', e => e.readOnly) === true);
+  await p.click('#cb');
+  check('checkbox follows state', cbOn === true && await p.$eval('#cb', e => e.checked) === false);
+  check('readOnly follows state after change', await p.$eval('#ro', e => e.readOnly) === false);
+  await p.click('#ta');
+  const echoes = [];
+  for (const k of 'abc') { await p.keyboard.type(k); echoes.push(await text(p, '#echo')); }
+  check('onChange on a textarea fires per keystroke', echoes.join('|') === 'a|ab|abc', echoes.join('|'));
+  await p.$eval('#ta', e => e.setSelectionRange(1, 1));
+  await p.keyboard.type('X');
+  const ta = await p.$eval('#ta', e => [e.value, e.selectionStart, document.activeElement && document.activeElement.id]);
+  check('typing keeps focus and caret', ta[0] === 'aXbc' && ta[1] === 2 && ta[2] === 'ta', JSON.stringify(ta));
+  await p.waitForTimeout(150);
+  check('timer and mount', await text(p, '#timer') === '1' && await p.evaluate(() => window.__updated >= 1));
+  check('props default', await text(p, '#theme') === 'dark');
+  check('no page errors', errors.length === 0, errors.join(' | '));
+
+  const e = await open(BOARD_ENC);
+  check('props default from entity-encoded data-props', await text(e.p, '#theme') === 'dark');
+
+  const t = await open(THROWS);
+  check('script error shows no holes', await text(t.p, '#p') === ' and ', JSON.stringify(await text(t.p, '#p')));
+  check('script error goes to the console', t.consoleErrors.length > 0);
+
+  const b = await open(BAD_SCRIPT);
+  check('uncompilable script shows no holes', await text(b.p, '#p') === '[]', await text(b.p, '#p'));
+
+  const i = await open(IMPORT);
+  check('x-import board still renders the rest', await text(i.p, '#p') === 'ok' && i.errors.length === 0, i.errors.join(' | '));
+
+  check('no network', requests === 0, String(requests));
+  await browser.close();
+  process.exit(failed ? 1 : 0);
+})();
