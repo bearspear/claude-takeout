@@ -1732,9 +1732,57 @@ function dcRuntime(lookup) {
   var log = function (what, e) { try { console.error('[design board] ' + what, e); } catch (x) { /* none */ } };
   var str = function (v) { return v == null || v === false || typeof v === 'function' ? '' : String(v); };
   var fill = function (text, scope) { return text.replace(HOLE, function (m, p) { return str(lookup(p, scope)); }); };
+  var UNITLESS = { opacity: 1, zIndex: 1, flex: 1, flexGrow: 1, flexShrink: 1, fontWeight: 1, lineHeight: 1, order: 1, zoom: 1, gridRow: 1, gridColumn: 1 };
+  // A style object as React writes it: camelCase to kebab-case, px added to a bare number where CSS needs a unit.
   var cssText = function (o) {
-    return Object.keys(o).map(function (k) { return k.replace(/[A-Z]/g, function (c) { return '-' + c.toLowerCase(); }) + ':' + str(o[k]); }).join(';');
+    return Object.keys(o).filter(function (k) { return o[k] != null && o[k] !== false && o[k] !== ''; }).map(function (k) {
+      var v = o[k];
+      return (k.indexOf('--') === 0 ? k : k.replace(/[A-Z]/g, function (c) { return '-' + c.toLowerCase(); })) + ':'
+        + (typeof v === 'number' && v !== 0 && !UNITLESS[k] && k.indexOf('--') !== 0 ? v + 'px' : String(v));
+    }).join(';');
   };
+  // claude.ai's runtime has React; boards use only createElement, to put an element in a hole. This stands in for
+  // that alone: a plain description, made into DOM nodes where a hole shows it (reactNodes). Not React.
+  var FRAGMENT = { dcFragment: true };
+  var isElement = function (v) { return !!v && typeof v === 'object' && v.dcElement === true; };
+  var showsNodes = function (v) { return isElement(v) || (Array.isArray(v) && v.some(function (x) { return isElement(x) || Array.isArray(x); })); };
+  if (!window.React) {
+    window.React = { Fragment: FRAGMENT, createElement: function (type, props) {
+      return { dcElement: true, type: type, props: props || {}, children: Array.prototype.slice.call(arguments, 2) };
+    } };
+  }
+  var SVG_TAGS = /^(svg|path|g|circle|rect|line|polyline|polygon|ellipse|text|tspan|defs|use|clipPath|linearGradient|radialGradient|stop|mask|pattern|symbol|title)$/;
+  function reactNodes(v, out, inSvg) {
+    if (v == null || v === false || v === true) return out;
+    if (Array.isArray(v)) { v.forEach(function (x) { reactNodes(x, out, inSvg); }); return out; }
+    if (!isElement(v)) { out.push(document.createTextNode(str(v))); return out; }
+    var props = v.props || {}, kids = v.children.length ? v.children : props.children;
+    if (v.type === FRAGMENT) return reactNodes(kids, out, inSvg);
+    if (typeof v.type === 'function') {
+      var r; try { r = v.type(Object.assign({}, props, { children: kids })); } catch (e) { log('element', e); return out; }
+      return reactNodes(r, out, inSvg);
+    }
+    if (typeof v.type !== 'string' || !/^[a-zA-Z][\w-]*$/.test(v.type)) return out;
+    var svg = inSvg || v.type === 'svg';
+    var el = svg && SVG_TAGS.test(v.type) ? document.createElementNS(SVG, v.type) : document.createElement(v.type);
+    el.__dcOn = {}; el.__dcProps = {};
+    Object.keys(props).forEach(function (k) {
+      var val = props[k];
+      if (k === 'children' || k === 'key' || k === 'ref' || k === 'dangerouslySetInnerHTML') return;
+      var m = /^on([A-Z][a-zA-Z]*)$/.exec(k);
+      if (m) { if (typeof val === 'function') el.__dcOn[EVENTS['on' + m[1].toLowerCase()] || m[1].toLowerCase()] = val; return; }
+      var name = k === 'className' ? 'class' : k === 'htmlFor' ? 'for' : k;
+      try {
+        if (name === 'style' && val && typeof val === 'object') el.setAttribute('style', cssText(val));
+        else if (BOOL[name.toLowerCase()]) { if (val) el.setAttribute(name, ''); el.__dcProps[BOOL[name.toLowerCase()]] = !!val; }
+        else if (/^(aria|data)-/.test(name)) { if (val != null) el.setAttribute(name, String(val)); }
+        else if (val != null && val !== false && typeof val !== 'function' && typeof val !== 'object') el.setAttribute(name, String(val));
+      } catch (e) { log('attribute ' + name, e); }
+    });
+    reactNodes(kids, [], svg).forEach(function (k) { el.appendChild(k); });
+    out.push(el);
+    return out;
+  }
   // React's onChange: every edit of a text field, the DOM's change for a checkbox, radio, select or file.
   var changeType = function (el) {
     var t = el.localName === 'input' ? String(el.type || '').toLowerCase() : '';
@@ -1769,7 +1817,7 @@ function dcRuntime(lookup) {
   function build(nodes, scope, out) {
     for (var i = 0; i < nodes.length; i++) {
       var n = nodes[i];
-      if (n.nodeType === 3) { out.push(document.createTextNode(fill(n.nodeValue, scope))); continue; }
+      if (n.nodeType === 3) { text(n.nodeValue, scope, out); continue; }
       if (n.nodeType !== 1) continue;
       var tag = n.localName;
       if (tag === 'helmet') continue;
@@ -1788,6 +1836,22 @@ function dcRuntime(lookup) {
       }
       out.push(element(n, scope));
     }
+    return out;
+  }
+
+  // A text node's holes: text, or where a value is an element (or a list holding some), those elements.
+  function text(value, scope, out) {
+    var at = 0, buf = '', m, start = out.length;
+    HOLE.lastIndex = 0;
+    while ((m = HOLE.exec(value))) {
+      var v = lookup(m[1], scope);
+      buf += value.slice(at, m.index);
+      at = m.index + m[0].length;
+      if (showsNodes(v)) { if (buf) out.push(document.createTextNode(buf)); buf = ''; reactNodes(v, out, false); }
+      else buf += Array.isArray(v) ? v.map(str).join('') : str(v);
+    }
+    buf += value.slice(at);
+    if (buf || out.length === start) out.push(document.createTextNode(buf));
     return out;
   }
 

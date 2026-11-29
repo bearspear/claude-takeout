@@ -48,6 +48,7 @@ Surveyed over every board file in the owner's two exports (476 files, 132 templa
   - `componentDidMount`, `componentDidUpdate(prevProps, prevState)` and `componentWillUnmount`, each used at least once.
   - Boards also call `setTimeout` (44 uses).
 - **Not used anywhere in either export:** `<dc-import>`, custom events, `className`, `htmlFor`, `key`, `ref`, `$index`, any `<sc-if>` else or negation form (only `value`), `setInterval`, `requestAnimationFrame`.
+- **Elements in holes (8 boards, found by the acceptance run):** `renderVals` may return `React.createElement('div', { style: {...} })` and a text hole shows it; claude.ai's runtime provides `window.React`. The viewer gives `window.React` a stand-in with only `createElement` and `Fragment`, building plain elements (style objects, `className`, `htmlFor`, `on…` handlers, children, lists, fragments, function types called once). Not React. *My call*, made during the build: without it those boards rendered with every hole blank.
 - **Design-system components (one board):** `Tinder for Triage`'s `Triage-hybrid` uses `<x-import component-from-global-scope="CommandZero.Button" label=… on-click="{{…}}">` (26 uses), drawn by the saved design system's `ds/c0/components/bundle.js`, which needs `window.React` (provided on claude.ai by the type's runtime, not saved).
 
 ## Goals

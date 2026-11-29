@@ -39,6 +39,10 @@ const BOARD = page(MARKUP, SCRIPT, `'${PROPS}'`);
 const BOARD_ENC = page('<span id="theme">{{theme}}</span>', 'class Component extends DCLogic { renderVals() { return { theme: this.props.theme }; } }', `"${enc(PROPS)}"`);
 const THROWS = page('<p id="p">{{a}} and <sc-for list="{{l}}" as="i">{{i}}</sc-for></p>', "class Component extends DCLogic { renderVals() { throw new Error('x'); } }");
 const BAD_SCRIPT = page('<p id="p">[{{a}}]</p>', 'class Component extends {');
+// claude.ai's runtime has React's createElement: a hole may hold an element (8 real boards make a spinner this way).
+const ELEMENT = page('<p id="p">a {{ spin }} b</p><div id="list">{{ many }}</div>', `class Component extends DCLogic { renderVals() { return {
+  spin: React.createElement('div', { id: 'sp', className: 'k', style: { width: 28, flex: 'none', borderTopColor: '#79c0ff' } }, 'in', React.createElement('b', null, 'x')),
+  many: [React.createElement('i', { key: 1 }, '1'), React.createElement(React.Fragment, null, React.createElement('i', null, '2'), '3')] }; } }`);
 const IMPORT = page('<x-import component-from-global-scope="A.B" label="L"></x-import><p id="p">{{a}}</p>', "class Component extends DCLogic { renderVals() { return { a: 'ok' }; } }");
 
 (async () => {
@@ -98,6 +102,11 @@ const IMPORT = page('<x-import component-from-global-scope="A.B" label="L"></x-i
 
   const b = await open(BAD_SCRIPT);
   check('uncompilable script shows no holes', await text(b.p, '#p') === '[]', await text(b.p, '#p'));
+
+  const el = await open(ELEMENT);
+  const sp = await el.p.$eval('#sp', d => [d.className, d.style.width, d.style.flex, d.style.borderTopColor, d.textContent, d.parentElement.id]).catch(() => null);
+  check('a hole can hold a React element', !!sp && sp.join('|') === 'k|28px|0 0 auto|rgb(121, 192, 255)|inx|p' && await text(el.p, '#p') === 'a inx b', JSON.stringify(sp));
+  check('a hole can hold a list and a fragment', await text(el.p, '#list') === '123' && el.errors.length === 0, await text(el.p, '#list'));
 
   const i = await open(IMPORT);
   check('x-import board still renders the rest', await text(i.p, '#p') === 'ok' && i.errors.length === 0, i.errors.join(' | '));
