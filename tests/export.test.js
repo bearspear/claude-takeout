@@ -3051,6 +3051,9 @@ test('an artifact found only by paging is saved at its live version, with a warn
   assert.strictEqual((errs.match(/quick list missed 1 artifact\b/g) || []).length, 1, errs);
   assert.ok(!/may be incomplete/.test(errs), errs);
   assert.match(files['index.md'], /\*\*Listed by claude\.ai:\*\* 2/);
+  const hint = (errs.split('### artifact list')[1] || '').split('###')[0];
+  assert.match(hint, /\*\*Recovery:\*\* They are saved like the others/, hint);
+  assert.ok(!/This one was not saved|run Export Artifacts again|compare index\.md/i.test(hint), hint);
 });
 
 test('a full list that could not be paged, or was cut at the page cap, warns that the export may be incomplete', async () => {
@@ -3060,6 +3063,11 @@ test('a full list that could not be paged, or was cut at the page cap, warns tha
   assert.match(failed.files['errors.txt'], /could not be read in full \(HTTP 500\).*may be incomplete/, failed.files['errors.txt']);
   const capped = await runArtifacts({ list: { frames, paging: { status: 'capped', added: 0 }, accountName: 'Mika', orgId: 'org-1' }, pages });
   assert.match(capped.files['errors.txt'], /longer than this export reads.*may be incomplete/, capped.files['errors.txt']);
+  for (const run of [failed, capped]) {
+    const hint = (run.files['errors.txt'].split('### artifact list')[1] || '').split('###')[0];
+    assert.match(hint, /\*\*Recovery:\*\* The artifacts listed in index\.md are saved\..*claude\.ai\/artifacts/s, hint);
+    assert.ok(!/This one was not saved/.test(hint), hint);
+  }
   const plainList = await runArtifacts({ frames, pages });
   assert.ok(!plainList.files['errors.txt'], 'a reply without paging (older content.js) warns nothing');
 });
