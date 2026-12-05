@@ -148,7 +148,13 @@ class ExportErrorCollector {
         return 'A page Claude published on claude.ai (publish_files) could not be saved, or only in part, or its file names were changed to be safe on disk. The chat itself is exported. Open the page on claude.ai (link in the note) while signed in, and export again; a page that was unpublished or deleted can no longer be saved.';
 
       case 'artifact_export':
-        return 'Export Artifacts saves the current version of each artifact claude.ai lists. This one was not saved, or only in part, or its file names were changed to stay inside its folder; the other artifacts are in the export. Open it on claude.ai (link in the note) while signed in, and run Export Artifacts again. An artifact that was unpublished, deleted or unshared can no longer be saved. When claude.ai\'s full list could not be read in full (a code, or longer than the export reads), compare index.md with claude.ai/artifacts. Artifacts found only by paging are saved without a card picture.';
+        if (details.list === 'paged') {
+          return 'They are saved like the others; only their card pictures are missing, since claude.ai gives those only in its quick list. No action needed.';
+        }
+        if (details.list === 'incomplete') {
+          return 'The artifacts listed in index.md are saved. Compare index.md with claude.ai/artifacts; to save one that is missing, open it on claude.ai while signed in and export again.';
+        }
+        return 'Export Artifacts saves the current version of each artifact claude.ai lists. This one was not saved, or only in part, or its file names were changed to stay inside its folder; the other artifacts are in the export. Open it on claude.ai (link in the note) while signed in, and run Export Artifacts again. An artifact that was unpublished, deleted or unshared can no longer be saved.';
 
       case 'session':
         return 'A Claude Code or Cowork session could not be saved, or only in part (its list entry, events or files). The other sessions and chats are in the export. Export again while signed in to claude.ai; a session that was deleted can no longer be saved.';
@@ -6508,7 +6514,7 @@ async function runArtifactStep(root, opts = {}) {
   const { artifacts = [], paging = null, listed = artifacts.length, fetchPublished, picturesAllowed = false, parts = null, onProgress = null, run = false } = opts;
   const store = opts.store || artifactStore(root, { prefix: opts.prefix || '' });
   const collector = opts.collector || new ExportErrorCollector(null, null, { label: 'Export Artifacts' });
-  const warn = (filename, message, note = null) => collector.addWarning('artifact_export', filename, message, { note });
+  const warn = (filename, message, note = null, extra = null) => collector.addWarning('artifact_export', filename, message, { note, ...extra });
   const state = {};
   const signal = opts.signal && typeof opts.signal === 'object' ? opts.signal : null;
   const stopped = () => !!(signal && signal.stopped);
@@ -6539,13 +6545,13 @@ async function runArtifactStep(root, opts = {}) {
   try {
     const compare = 'Compare index.md with claude.ai/artifacts.';
     if (paging && paging.status === 'failed') {
-      warn('artifact list', `claude.ai's artifact list could not be read in full (${paging.code}), so this export has the ${listed} artifacts of its quick list and may be incomplete.`, compare);
+      warn('artifact list', `claude.ai's artifact list could not be read in full (${paging.code}), so this export has the ${listed} artifacts of its quick list and may be incomplete.`, compare, { list: 'incomplete' });
     } else if (paging && paging.status === 'capped') {
-      warn('artifact list', `claude.ai's artifact list is longer than this export reads, so this export may be incomplete.`, compare);
+      warn('artifact list', `claude.ai's artifact list is longer than this export reads, so this export may be incomplete.`, compare, { list: 'incomplete' });
     }
     if (paging && paging.added > 0) {
       const n = paging.added;
-      warn('artifact list', `claude.ai's quick list missed ${n} artifact${n === 1 ? '' : 's'}; ${n === 1 ? 'it was' : 'they were'} found by paging through its full list and saved without a card picture.`);
+      warn('artifact list', `claude.ai's quick list missed ${n} artifact${n === 1 ? '' : 's'}; ${n === 1 ? 'it was' : 'they were'} found by paging through its full list and saved without a card picture.`, null, { list: 'paged' });
     }
     const thumbState = {};
     const writeParts = (list) => { for (const p of list) root.file(`viewer-files/${p.name}`, p.body); };
