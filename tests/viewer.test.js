@@ -2203,6 +2203,63 @@ test('boardFlags', () => {
   assert.deepStrictEqual(boardFlags(null), { templated: false, blobs: false });
 });
 
+const { isDcBoard, dcImports, dcRewrite, dcLookup, RTC_SHIM: RTC_SHIM_DC } = require('../viewer/viewer-logic.js');
+
+test('isDcBoard needs <x-dc>, a data-dc-script and a template', () => {
+  const ok = '<x-dc><p>{{a}}</p></x-dc><script type="text/x-dc" data-dc-script>class Component extends DCLogic{}</script>';
+  assert.strictEqual(isDcBoard(ok), true);
+  assert.strictEqual(isDcBoard('<x-dc><p>{{a}}</p></x-dc>'), false);
+  assert.strictEqual(isDcBoard('<p>{{a}}</p><script data-dc-script></script>'), false);
+  assert.strictEqual(isDcBoard('<x-dc><p>plain</p></x-dc><script data-dc-script></script>'), false);
+  assert.strictEqual(isDcBoard(null), false);
+});
+
+test('dcImports finds dc-import and x-import', () => {
+  assert.strictEqual(dcImports('<x-import component-from-global-scope="A.B">'), true);
+  assert.strictEqual(dcImports('<dc-import src="a">'), true);
+  assert.strictEqual(dcImports('<x-dc></x-dc>'), false);
+  assert.strictEqual(dcImports(null), false);
+});
+
+test('dcRewrite turns sc-for and sc-if into templates inside x-dc only', () => {
+  const src = '<head><sc-if></sc-if></head><x-dc><table><tbody><sc-for list="{{rows}}" as="r"><tr><td>{{r.n}}</td></tr></sc-for></tbody></table>'
+    + '<sc-if value="{{a}}"><sc-for list="{{b}}" as="x">{{x}}</sc-for></sc-if></x-dc><script data-dc-script>const s = "<sc-for>";</script>';
+  const out = dcRewrite(src);
+  assert.ok(out.startsWith('<head><sc-if></sc-if></head><x-dc><template data-dc-root><table>'));
+  assert.ok(out.includes('<tbody><template data-sc="for" list="{{rows}}" as="r"><tr>'));
+  assert.ok(out.includes('<template data-sc="if" value="{{a}}"><template data-sc="for" list="{{b}}" as="x">{{x}}</template></template></template></x-dc>'));
+  assert.ok(out.endsWith('<script data-dc-script>const s = "<sc-for>";</script>'));
+  assert.ok(!/<\/?sc-(for|if)\b/.test(out.slice(out.indexOf('<x-dc>'), out.indexOf('</x-dc>'))));
+  assert.strictEqual(dcRewrite('<p>no x-dc {{a}}</p>'), '<p>no x-dc {{a}}</p>');
+});
+
+test('dcRewrite makes x-dc content inert and stops at the first </x-dc>', () => {
+  const out = dcRewrite('<x-dc a="1"><img src="{{p}}"></x-dc><script data-dc-script>"</x-dc><sc-for>"</script>');
+  assert.strictEqual(out, '<x-dc a="1"><template data-dc-root><img src="{{p}}"></template></x-dc><script data-dc-script>"</x-dc><sc-for>"</script>');
+});
+
+test('dcLookup reads dotted paths and literals', () => {
+  const scope = { a: { b: { c: 3 } }, s: 'x', z: 0 };
+  assert.strictEqual(dcLookup('a.b.c', scope), 3);
+  assert.strictEqual(dcLookup('a.q.c', scope), undefined);
+  assert.strictEqual(dcLookup('z', scope), 0);
+  assert.strictEqual(dcLookup('true', scope), true);
+  assert.strictEqual(dcLookup('false', scope), false);
+  assert.strictEqual(dcLookup('null', scope), null);
+  assert.strictEqual(dcLookup('-2.5', scope), -2.5);
+  assert.strictEqual(dcLookup("'hi'", scope), 'hi');
+  assert.strictEqual(dcLookup('"hi"', scope), 'hi');
+  assert.strictEqual(dcLookup('constructor', Object.create(null)), undefined);
+  assert.strictEqual(dcLookup('s.constructor', scope), undefined);
+});
+
+test('artifactPreviewDoc without a prelude is unchanged, with one puts it after the shims', () => {
+  const plain = artifactPreviewDoc('<p>x</p>', 'index.html', {}).srcdoc;
+  assert.strictEqual(artifactPreviewDoc('<p>x</p>', 'index.html', {}, '').srcdoc, plain);
+  const withP = artifactPreviewDoc('<p>x</p>', 'index.html', {}, '<script>P</script>').srcdoc;
+  assert.ok(withP.includes(`${RTC_SHIM_DC}<script>P</script><p>x</p>`));
+});
+
 test('noteFill', () => {
   for (const f of ['teal', 'orange', 'yellow', 'green', 'blue', 'pink', 'purple', 'red']) assert.strictEqual(noteFill(f), f);
   for (const f of ['magenta', null, undefined, 3, 'TEAL ']) assert.strictEqual(noteFill(f), 'grey', String(f));

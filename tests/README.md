@@ -57,6 +57,7 @@ PW=/path/to/node_modules/playwright-core CHROME_EXE=/path/to/Chromium node tests
 PW=/path/to/node_modules/playwright-core CHROME_EXE=/path/to/Chromium node tests/e2e/cards.e2e.js
 PW=/path/to/node_modules/playwright-core CHROME_EXE=/path/to/Chromium node tests/e2e/colors.e2e.js
 PW=/path/to/node_modules/playwright-core CHROME_EXE=/path/to/Chromium node tests/e2e/combined.e2e.js
+PW=/path/to/node_modules/playwright-core CHROME_EXE=/path/to/Chromium node tests/e2e/dc-runtime.e2e.js
 PW=/path/to/node_modules/playwright-core CHROME_EXE=/path/to/Chromium node tests/e2e/design.e2e.js
 PW=/path/to/node_modules/playwright-core CHROME_EXE=/path/to/Chromium node tests/e2e/download.e2e.js
 PW=/path/to/node_modules/playwright-core CHROME_EXE=/path/to/Chromium node tests/e2e/files.e2e.js

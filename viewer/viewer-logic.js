@@ -644,10 +644,11 @@ const STORAGE_SHIM = `<script>(function(){function mem(){var d=Object.create(nul
 const RTC_SHIM = `<script>(function(){['RTCPeerConnection','webkitRTCPeerConnection','RTCDataChannel','RTCSessionDescription','RTCIceCandidate'].forEach(function(n){try{Object.defineProperty(window,n,{get:function(){return undefined},set:function(){},configurable:false,enumerable:false})}catch(e){try{delete window[n]}catch(e){}}})})()</script>`;
 
 // The sandboxed document for an artifact's start file: policy first, then the storage and WebRTC shims, then the page.
-function artifactPreviewDoc(text, startPath, payload) {
+// prelude: markup put right after the shims, before the page (a Design board's template runtime); '' for none.
+function artifactPreviewDoc(text, startPath, payload, prelude = '') {
   const rest = String(text).replace(/^﻿?\s*<!doctype[^>]*>/i, '');
   return {
-    srcdoc: `<!doctype html><meta http-equiv="Content-Security-Policy" content="${PREVIEW_CSP}">${STORAGE_SHIM}${RTC_SHIM}${inlineArtifact(rest, startPath, payload)}${SIZE_SCRIPT}`,
+    srcdoc: `<!doctype html><meta http-equiv="Content-Security-Policy" content="${PREVIEW_CSP}">${STORAGE_SHIM}${RTC_SHIM}${prelude}${inlineArtifact(rest, startPath, payload)}${SIZE_SCRIPT}`,
     remote: remoteScripts(rest),
   };
 }
@@ -1664,6 +1665,356 @@ function boardFlags(text) {
   return { templated: /\{\{|<sc-|<dc-import/i.test(t), blobs: t.includes('/_blob/') };
 }
 
+// ---- Design boards in claude.ai's template format (v1.26.0) ----
+// A board in the Design format: its markup in <x-dc>, its logic in a data-dc-script, and some template in it.
+// Only these get the template runtime; every other board is previewed exactly as before.
+function isDcBoard(text) {
+  return typeof text === 'string' && text.includes('<x-dc') && text.includes('data-dc-script') && boardFlags(text).templated;
+}
+
+// A board using components the export doesn't have: claude.ai's <dc-import>, or a design system's <x-import>
+// (drawn by its bundle with React, which only claude.ai's runtime provides).
+function dcImports(text) {
+  return typeof text === 'string' && /<(dc|x)-import\b/i.test(text);
+}
+
+// <sc-for> and <sc-if> as <template data-sc="for|if">, inside <x-dc> only: the HTML parser moves an unknown element
+// out of a table before any script sees it, but keeps a <template> where it is, so repeated rows stay rows. The
+// whole content goes in a <template data-dc-root>, so until the runtime renders it nothing in it is live: no image
+// loads "{{x}}", no on… attribute compiles. The first </x-dc> ends it, as the parser would.
+function dcRewrite(text) {
+  const s = String(text);
+  const start = s.indexOf('<x-dc');
+  const open = start < 0 ? -1 : s.indexOf('>', start);
+  const end = open < 0 ? -1 : s.indexOf('</x-dc>', open);
+  if (end < 0) return s;
+  const mid = s.slice(open + 1, end)
+    .replace(/<sc-(for|if)(?=[\s>])/g, '<template data-sc="$1"')
+    .replace(/<\/sc-(for|if)\s*>/g, '</template>');
+  return s.slice(0, open + 1) + '<template data-dc-root>' + mid + '</template>' + s.slice(end);
+}
+
+// A hole's value: a literal (true, false, null, a number, a quoted string) or a dotted path through own properties.
+// Self-contained: dcRuntime gets it serialized, as its argument.
+function dcLookup(path, scope) {
+  const p = String(path).trim();
+  if (p === 'true') return true;
+  if (p === 'false') return false;
+  if (p === 'null') return null;
+  if (/^-?\d+(\.\d+)?$/.test(p)) return Number(p);
+  if (/^'[^']*'$|^"[^"]*"$/.test(p)) return p.slice(1, -1);
+  let v = scope;
+  for (const k of p.split('.')) {
+    if (v == null || (typeof v !== 'object' && typeof v !== 'function')) return undefined;
+    let owner = v, found = false;
+    while (owner && owner !== Object.prototype && owner !== Function.prototype && owner !== Array.prototype) {
+      if (Object.prototype.hasOwnProperty.call(owner, k)) { found = true; break; }
+      owner = Object.getPrototypeOf(owner);
+    }
+    if (!found && !(Array.isArray(v) && k === 'length')) return undefined;
+    v = v[k];
+  }
+  return v;
+}
+
+// The template runtime, in place of claude.ai's support.js (never in an export). Runs only inside a board's own
+// sandboxed preview frame, serialized there by DC_PRELUDE with dcLookup as lookup, so it refers to nothing outside
+// itself. It reads the board's <x-dc> markup (sc-for/sc-if already <template data-sc> by dcRewrite) and its
+// `class Component extends DCLogic`, fills holes, repeats lists, applies conditions, puts <helmet> in <head>, wires
+// React-style events and re-renders on setState, patching the page in place so focus and caret survive. A hole with
+// no value is empty; code that throws is logged and rendered with what is left, never with {{ }} showing.
+function dcRuntime(lookup) {
+  'use strict';
+  var HOLE = /\{\{\s*([^}]*?)\s*\}\}/g;
+  var ONE = /^\s*\{\{\s*([^}]*?)\s*\}\}\s*$/;
+  var BOOL = { checked: 'checked', disabled: 'disabled', selected: 'selected', hidden: 'hidden', readonly: 'readOnly',
+    required: 'required', multiple: 'multiple', open: 'open', autofocus: 'autofocus' };
+  var EVENTS = { onclick: 'click', oninput: 'input', onkeydown: 'keydown', onkeyup: 'keyup', onchange: 'change',
+    onmouseenter: 'mouseenter', onmouseleave: 'mouseleave', onfocus: 'focus', onblur: 'blur', onsubmit: 'submit',
+    ondoubleclick: 'dblclick', ondblclick: 'dblclick', onpointerdown: 'pointerdown', onpointerup: 'pointerup' };
+  var SVG = 'http://www.w3.org/2000/svg';
+  // Any React-style on… name: the known ones mapped (onDoubleClick is dblclick), the rest its DOM event (onWheel).
+  var eventType = function (name) { return EVENTS[name] || name.slice(2); };
+  var log = function (what, e) { try { console.error('[design board] ' + what, e); } catch (x) { /* none */ } };
+  var str = function (v) { return v == null || v === false || typeof v === 'function' ? '' : String(v); };
+  var fill = function (text, scope) { return text.replace(HOLE, function (m, p) { return str(lookup(p, scope)); }); };
+  var UNITLESS = { opacity: 1, zIndex: 1, flex: 1, flexGrow: 1, flexShrink: 1, fontWeight: 1, lineHeight: 1, order: 1, zoom: 1, gridRow: 1, gridColumn: 1 };
+  // A style object as React writes it: camelCase to kebab-case, px added to a bare number where CSS needs a unit.
+  var cssText = function (o) {
+    return Object.keys(o).filter(function (k) { return o[k] != null && o[k] !== false && o[k] !== ''; }).map(function (k) {
+      var v = o[k];
+      return (k.indexOf('--') === 0 ? k : k.replace(/[A-Z]/g, function (c) { return '-' + c.toLowerCase(); })) + ':'
+        + (typeof v === 'number' && v !== 0 && !UNITLESS[k] && k.indexOf('--') !== 0 ? v + 'px' : String(v));
+    }).join(';');
+  };
+  // claude.ai's runtime has React; boards use only createElement, to put an element in a hole. This stands in for
+  // that alone: a plain description, made into DOM nodes where a hole shows it (reactNodes). Not React.
+  var FRAGMENT = { dcFragment: true };
+  var isElement = function (v) { return !!v && typeof v === 'object' && v.dcElement === true; };
+  var showsNodes = function (v) { return isElement(v) || (Array.isArray(v) && v.some(function (x) { return isElement(x) || Array.isArray(x); })); };
+  if (!window.React) {
+    window.React = { Fragment: FRAGMENT, createElement: function (type, props) {
+      return { dcElement: true, type: type, props: props || {}, children: Array.prototype.slice.call(arguments, 2) };
+    } };
+  }
+  var SVG_TAGS = /^(svg|path|g|circle|rect|line|polyline|polygon|ellipse|text|tspan|defs|use|clipPath|linearGradient|radialGradient|stop|mask|pattern|symbol|title)$/;
+  function reactNodes(v, out, inSvg) {
+    if (v == null || v === false || v === true) return out;
+    if (Array.isArray(v)) { v.forEach(function (x) { reactNodes(x, out, inSvg); }); return out; }
+    if (!isElement(v)) { out.push(document.createTextNode(str(v))); return out; }
+    var props = v.props || {}, kids = v.children.length ? v.children : props.children;
+    if (v.type === FRAGMENT) return reactNodes(kids, out, inSvg);
+    if (typeof v.type === 'function') {
+      var r; try { r = v.type(Object.assign({}, props, { children: kids })); } catch (e) { log('element', e); return out; }
+      return reactNodes(r, out, inSvg);
+    }
+    if (typeof v.type !== 'string' || !/^[a-zA-Z][\w-]*$/.test(v.type)) return out;
+    var svg = inSvg || v.type === 'svg';
+    var el = svg && SVG_TAGS.test(v.type) ? document.createElementNS(SVG, v.type) : document.createElement(v.type);
+    el.__dcOn = {}; el.__dcProps = {};
+    var change = null;
+    Object.keys(props).forEach(function (k) {
+      var val = props[k];
+      if (k === 'children' || k === 'key' || k === 'ref' || k === 'dangerouslySetInnerHTML') return;
+      var m = /^on([A-Z][a-zA-Z]*)$/.exec(k);
+      if (m) { if (typeof val === 'function') { if (m[1] === 'Change') change = val; else el.__dcOn[eventType('on' + m[1].toLowerCase())] = val; } return; }
+      var name = k === 'className' ? 'class' : k === 'htmlFor' ? 'for' : k;
+      try {
+        if (name === 'style' && val && typeof val === 'object') el.setAttribute('style', cssText(val));
+        else if (BOOL[name.toLowerCase()]) { if (val) el.setAttribute(name, ''); el.__dcProps[BOOL[name.toLowerCase()]] = !!val; }
+        else if (/^(aria|data)-/.test(name)) { if (val != null) el.setAttribute(name, String(val)); }
+        else if (val != null && val !== false && typeof val !== 'function' && typeof val !== 'object') el.setAttribute(name, String(val));
+      } catch (e) { log('attribute ' + name, e); }
+    });
+    onChange(el, change);
+    reactNodes(kids, [], svg).forEach(function (k) { el.appendChild(k); });
+    out.push(el);
+    return out;
+  }
+  // React's onChange: every edit of a text field, the DOM's change for a checkbox, radio, select or file.
+  var changeType = function (el) {
+    var t = el.localName === 'input' ? String(el.type || '').toLowerCase() : '';
+    return el.localName === 'select' || t === 'checkbox' || t === 'radio' || t === 'file' ? 'change'
+      : el.localName === 'textarea' || el.localName === 'input' ? 'input' : 'change';
+  };
+
+  var comp = null, template = null, host = null, pending = null, burst = 0, heads = [];
+  var BURST_MAX = 50;
+
+  function DCLogic(props) { this.props = props || {}; this.state = {}; }
+  DCLogic.prototype.renderVals = function () { return {}; };
+  DCLogic.prototype.setState = function (patch, cb) {
+    var prev = this.state;
+    var next = typeof patch === 'function' ? patch(this.state, this.props) : patch;
+    this.state = Object.assign({}, this.state, next || {});
+    schedule(prev, cb);
+  };
+  DCLogic.prototype.forceUpdate = function (cb) { schedule(this.state, cb); };
+
+  function schedule(prevState, cb) {
+    if (pending) { if (typeof cb === 'function') pending.cbs.push(cb); return; }
+    pending = { prevState: prevState, cbs: typeof cb === 'function' ? [cb] : [] };
+    // Updates that keep causing updates (a componentDidUpdate that always sets state) stop after BURST_MAX renders
+    // in one turn, as React stops them, instead of hanging the frame; the count starts again on the next task.
+    if (burst === 0) setTimeout(function () { burst = 0; }, 0);
+    Promise.resolve().then(function () {
+      var p = pending; pending = null;
+      if (!comp) return;
+      if (++burst > BURST_MAX) { if (burst === BURST_MAX + 1) log('too many updates in a row; stopped', null); return; }
+      render();
+      if (typeof comp.componentDidUpdate === 'function') { try { comp.componentDidUpdate(comp.props, p.prevState); } catch (e) { log('componentDidUpdate', e); } }
+      p.cbs.forEach(function (f) { try { f(); } catch (e) { log('setState callback', e); } });
+    });
+  }
+
+  // A template's children: its content, or inside <svg> (where the parser makes it an SVG element) its own children.
+  function kidsOf(n) { return n.content ? n.content.childNodes : n.childNodes; }
+
+  function build(nodes, scope, out) {
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (n.nodeType === 3) { text(n.nodeValue, scope, out); continue; }
+      if (n.nodeType !== 1) continue;
+      var tag = n.localName;
+      if (tag === 'helmet') continue;
+      var sc = tag === 'template' ? n.getAttribute('data-sc') : null;
+      if (sc === 'for') {
+        var m = ONE.exec(n.getAttribute('list') || '');
+        var list = m ? lookup(m[1], scope) : null;
+        var as = n.getAttribute('as') || 'item';
+        var each = kidsOf(n);
+        if (Array.isArray(list)) list.forEach(function (item) { var child = Object.create(scope); child[as] = item; build(each, child, out); });
+        continue;
+      }
+      if (sc === 'if') {
+        var c = ONE.exec(n.getAttribute('value') || '');
+        if (c && lookup(c[1], scope)) build(kidsOf(n), scope, out);
+        continue;
+      }
+      out.push(element(n, scope));
+    }
+    return out;
+  }
+
+  // A text node's holes: text, or where a value is an element (or a list holding some), those elements.
+  function text(value, scope, out) {
+    var at = 0, buf = '', m, start = out.length;
+    HOLE.lastIndex = 0;
+    while ((m = HOLE.exec(value))) {
+      var v = lookup(m[1], scope);
+      buf += value.slice(at, m.index);
+      at = m.index + m[0].length;
+      if (showsNodes(v)) { if (buf) out.push(document.createTextNode(buf)); buf = ''; reactNodes(v, out, false); }
+      else buf += Array.isArray(v) ? v.map(str).join('') : str(v);
+    }
+    buf += value.slice(at);
+    if (buf || out.length === start) out.push(document.createTextNode(buf));
+    return out;
+  }
+
+  function element(n, scope) {
+    var tag = n.localName;
+    var el = n.namespaceURI === SVG ? document.createElementNS(SVG, tag) : document.createElement(tag);
+    el.__dcOn = {}; el.__dcProps = {};
+    var change = null;
+    for (var i = 0; i < n.attributes.length; i++) {
+      var a = n.attributes[i], name = a.name.toLowerCase(), one = ONE.exec(a.value);
+      if (name.indexOf('hint-placeholder') === 0) continue;
+      if (/^on[a-z]+$/.test(name)) {
+        var f = one ? lookup(one[1], scope) : null;
+        if (typeof f === 'function') { if (name === 'onchange') change = f; else el.__dcOn[eventType(name)] = f; }
+        continue;
+      }
+      var v = one ? lookup(one[1], scope) : fill(a.value, scope);
+      try {
+        if (BOOL[name]) {
+          var on = one ? !!v && v !== 'false' : v !== 'false';
+          if (on) el.setAttribute(a.name, '');
+          el.__dcProps[BOOL[name]] = on;
+        } else if (name === 'value' && (tag === 'input' || tag === 'textarea' || tag === 'select')) {
+          el.__dcProps.value = str(v);
+          if (tag === 'input') el.setAttribute('value', str(v));
+        } else if (/^(aria|data)-/.test(name)) {
+          if (v != null) el.setAttribute(a.name, typeof v === 'boolean' ? String(v) : str(v));
+        } else if (name === 'style' && v && typeof v === 'object') {
+          el.setAttribute('style', cssText(v));
+        } else if (v != null && v !== false) {
+          el.setAttribute(a.name, typeof v === 'function' ? '' : String(v));
+        }
+      } catch (e) { log('attribute ' + a.name, e); }
+    }
+    onChange(el, change);
+    build(tag === 'template' ? n.content.childNodes : n.childNodes, scope, []).forEach(function (k) { el.appendChild(k); });
+    return el;
+  }
+  function both(f, g) { return function (e) { f(e); g(e); }; }
+  // React's onChange on el, by its kind (changeType), after any onInput it has.
+  function onChange(el, f) { if (!f) return; var t = changeType(el); el.__dcOn[t] = el.__dcOn[t] && t === 'input' ? both(el.__dcOn[t], f) : f; }
+
+  function syncEvents(live, fresh) {
+    live.__dcOn = fresh.__dcOn || {};
+    if (!live.__dcBound) live.__dcBound = {};
+    Object.keys(live.__dcOn).forEach(function (type) {
+      if (live.__dcBound[type]) return;
+      live.__dcBound[type] = true;
+      live.addEventListener(type, function (e) {
+        var f = live.__dcOn && live.__dcOn[type];
+        if (typeof f === 'function') { try { f(e); } catch (err) { log('handler ' + type, err); } }
+      });
+    });
+  }
+  function syncProps(live, fresh) {
+    var p = fresh.__dcProps || {};
+    Object.keys(p).forEach(function (k) {
+      if (k === 'value') { if (live.value !== p.value) live.value = p.value; }
+      else if (k in live && live[k] !== p[k]) live[k] = p[k];
+    });
+  }
+  function wire(el) {
+    syncEvents(el, el);
+    for (var i = 0; i < el.children.length; i++) wire(el.children[i]);
+    syncProps(el, el);
+  }
+  // Live children made to match fresh ones by position, keeping a node where the tag matches (focus, caret, scroll).
+  function patch(parent, fresh) {
+    var live = Array.prototype.slice.call(parent.childNodes);
+    fresh.forEach(function (f, i) {
+      var l = live[i];
+      if (!l) { parent.appendChild(f); if (f.nodeType === 1) wire(f); return; }
+      if (l.nodeType === 3 && f.nodeType === 3) { if (l.nodeValue !== f.nodeValue) l.nodeValue = f.nodeValue; return; }
+      if (l.nodeType === 1 && f.nodeType === 1 && l.localName === f.localName && l.namespaceURI === f.namespaceURI) {
+        Array.prototype.slice.call(l.attributes).forEach(function (a) { if (!f.hasAttribute(a.name)) l.removeAttribute(a.name); });
+        Array.prototype.slice.call(f.attributes).forEach(function (a) { if (l.getAttribute(a.name) !== a.value) l.setAttribute(a.name, a.value); });
+        syncEvents(l, f);
+        patch(l, Array.prototype.slice.call(f.childNodes));
+        syncProps(l, f);
+        return;
+      }
+      parent.replaceChild(f, l);
+      if (f.nodeType === 1) wire(f);
+    });
+    for (var j = live.length - 1; j >= fresh.length; j--) parent.removeChild(live[j]);
+  }
+
+  function render() {
+    var vals = {};
+    try { vals = comp.renderVals() || {}; } catch (e) { log('renderVals', e); vals = {}; }
+    var scope = Object.assign(Object.create(null), comp.props, vals);
+    try { patch(host, build(template.content.childNodes, scope, [])); } catch (e) { log('render', e); }
+    heads.forEach(function (h) { var v = fill(h.text, scope); if (h.node.nodeValue !== v) h.node.nodeValue = v; });
+  }
+
+  function start() {
+    host = document.querySelector('x-dc');
+    if (!host) return;
+    // The markup is in dcRewrite's inert <template data-dc-root>; anything else in <x-dc> moves into one too.
+    template = document.createElement('template');
+    while (host.firstChild) {
+      var f = host.firstChild;
+      if (f.nodeType === 1 && f.localName === 'template' && f.hasAttribute('data-dc-root')) { template.content.appendChild(f.content); host.removeChild(f); }
+      else template.content.appendChild(f);
+    }
+    // <helmet> goes to <head>; a hole in its text (a <title>) is filled on every render.
+    var helmets = template.content.querySelectorAll('helmet');
+    for (var h = 0; h < helmets.length; h++) {
+      var walk = document.createTreeWalker(helmets[h], NodeFilter.SHOW_TEXT);
+      for (var t; (t = walk.nextNode());) if (t.nodeValue.indexOf('{{') >= 0) heads.push({ node: t, text: t.nodeValue });
+      while (helmets[h].firstChild) document.head.appendChild(document.adoptNode(helmets[h].firstChild));
+    }
+    var script = document.querySelector('script[type="text/x-dc"][data-dc-script]');
+    var props = {};
+    try {
+      var spec = JSON.parse((script && script.getAttribute('data-props')) || '{}');
+      Object.keys(spec || {}).forEach(function (k) { var v = spec[k]; if (k.charAt(0) !== '$' && v && typeof v === 'object' && 'default' in v) props[k] = v.default; });
+    } catch (e) { log('data-props', e); }
+    var Component = DCLogic;
+    try {
+      Component = new Function('DCLogic', (script ? script.textContent : '') + '\n;return typeof Component === "function" ? Component : DCLogic;')(DCLogic);
+    } catch (e) { log('component', e); Component = DCLogic; }
+    try { comp = new Component(props); } catch (e) { log('constructor', e); comp = new DCLogic(props); }
+    if (!comp.props) comp.props = props;
+    if (!comp.state || typeof comp.state !== 'object') comp.state = {};
+    if (typeof comp.renderVals !== 'function') comp.renderVals = DCLogic.prototype.renderVals;
+    render();
+    host.style.display = 'contents';
+    host.style.visibility = 'visible';
+    if (typeof comp.componentDidMount === 'function') { try { comp.componentDidMount(); } catch (e) { log('componentDidMount', e); } }
+    window.addEventListener('pagehide', function () {
+      if (comp && typeof comp.componentWillUnmount === 'function') { try { comp.componentWillUnmount(); } catch (e) { log('componentWillUnmount', e); } }
+    });
+  }
+  var go = function () { try { start(); } catch (e) { log('start', e); } };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go); else go();
+}
+
+// What a Design board's preview gets after the shims: <x-dc> hidden until its first render, and the runtime.
+const DC_PRELUDE = `<style>x-dc{visibility:hidden}</style><script>(${dcRuntime})(${dcLookup});</script>`;
+
+// A Design-format board's sandboxed document (isDcBoard): the page with sc-for/sc-if rewritten, and the runtime.
+function dcBoardDoc(text, startPath, payload) {
+  return artifactPreviewDoc(dcRewrite(text), startPath, payload, DC_PRELUDE).srcdoc;
+}
+
 // The canvas from canvas.json's text: { width, height, title, boards: [{ name, path, x, y, w, h, title, held }],
 // notes: [{ id, text, x, y, w, fill, heading }], skipped: [{ name, title }] }, shifted so the smallest x and y are 0;
 // null when it isn't a canvas or no board's file is held (held(path) says). Boards: keys of boards naming a
@@ -2163,5 +2514,5 @@ function pageZoom(wrapper, frame, opts = {}) {
 }
 
 if (typeof module === 'object' && module.exports) {
-  module.exports = { partText, artifactShortId, sessionArtifacts, sessionsMaking, markdownParser, splitFences, chainFrom, siblingsOf, leafUnder, switchBranch, parseHash, formatHash, placeholderMark, splitPlaceholders, protectMath, addCitations, beforeCitation, fillPlaceholders, sanitizeHtml, toolInputText, HIGHLIGHT_LIMIT, tameMarkdown, languageOfFile, PREVIEW_CSP, REMOTE_NOTE, inlineSiblings, remoteScripts, previewDoc, resolveArtifactPath, inlineArtifact, artifactPreviewDoc, STORAGE_SHIM, RTC_SHIM, decodeAttr, artifactTabs, relativeTime, parseArtifactHash, chatFileTexts, versionCopyTexts, fileKindGroup, inChatsFiles, alsoInChat, artifactSourceLine, artifactLinkGroups, artifactsEntry, FLAG_NOTES, flagNote, parseInChatsHash, formatInChatsHash, resolveFile, OPENABLE_EXTENSIONS, isAddedId, addedFile, addedForChat, addedTree, filterAdded, fileViews, fileKindLabel, openableHref, buildSearchIndex, searchChats, parseQuery, groupHits, markTerms, chatFiles, countTerms, foldCase, shownText, findPlan, groupChats, linkProjects, RECENT_LIMIT, LIST_PAGE, recentChats, projectList, filterByText, parseListHash, copyText, attachmentNames, uploadName, fileSearchSources, fileHit, downloadName, dataUrlBytes, saveBytes, designCanvas, boardFlags, noteFill, DESIGN_BOARD_MAX, DESIGN_NOTE_MAX, canvasScale, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX, canvasFit, clampPan, panAbout, DESIGN_COORD_MAX, DESIGN_SIZE_MAX, ZOOM_STEPS, PICTURE_MAX_SIDE, clampZoom, stepZoom, wheelFactor, zoomAbout, fitZoom, pictureRange, doubleClickZoom, svgNaturalSize, svgHasScripts, svgAsPicture, svgDataUrl, pageFit, SIZE_SCRIPT, pageZoom };
+  module.exports = { partText, artifactShortId, sessionArtifacts, sessionsMaking, markdownParser, splitFences, chainFrom, siblingsOf, leafUnder, switchBranch, parseHash, formatHash, placeholderMark, splitPlaceholders, protectMath, addCitations, beforeCitation, fillPlaceholders, sanitizeHtml, toolInputText, HIGHLIGHT_LIMIT, tameMarkdown, languageOfFile, PREVIEW_CSP, REMOTE_NOTE, inlineSiblings, remoteScripts, previewDoc, resolveArtifactPath, inlineArtifact, artifactPreviewDoc, STORAGE_SHIM, RTC_SHIM, decodeAttr, artifactTabs, relativeTime, parseArtifactHash, chatFileTexts, versionCopyTexts, fileKindGroup, inChatsFiles, alsoInChat, artifactSourceLine, artifactLinkGroups, artifactsEntry, FLAG_NOTES, flagNote, parseInChatsHash, formatInChatsHash, resolveFile, OPENABLE_EXTENSIONS, isAddedId, addedFile, addedForChat, addedTree, filterAdded, fileViews, fileKindLabel, openableHref, buildSearchIndex, searchChats, parseQuery, groupHits, markTerms, chatFiles, countTerms, foldCase, shownText, findPlan, groupChats, linkProjects, RECENT_LIMIT, LIST_PAGE, recentChats, projectList, filterByText, parseListHash, copyText, attachmentNames, uploadName, fileSearchSources, fileHit, downloadName, dataUrlBytes, saveBytes, designCanvas, boardFlags, isDcBoard, dcImports, dcRewrite, dcLookup, dcRuntime, DC_PRELUDE, dcBoardDoc, noteFill, DESIGN_BOARD_MAX, DESIGN_NOTE_MAX, canvasScale, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX, canvasFit, clampPan, panAbout, DESIGN_COORD_MAX, DESIGN_SIZE_MAX, ZOOM_STEPS, PICTURE_MAX_SIDE, clampZoom, stepZoom, wheelFactor, zoomAbout, fitZoom, pictureRange, doubleClickZoom, svgNaturalSize, svgHasScripts, svgAsPicture, svgDataUrl, pageFit, SIZE_SCRIPT, pageZoom };
 }

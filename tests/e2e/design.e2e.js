@@ -19,6 +19,12 @@ const art = (slug, title, extra = {}) => ({ slug, title, typeSlug: DESIGN_TYPE, 
 const board = (name, extra = '') => `<!doctype html><html><head><meta charset="utf-8"><script src="./support.js"></script></head><body><x-dc><helmet><style>body{margin:0}</style></helmet>`
   + `<div id="b" style="width:300px;height:200px;background:#eef">${name}${extra}</div></x-dc>`
   + `<script>const say = () => console.log('BOARD ${name}'); say(); setTimeout(say, 120);</script></body></html>`;
+// A board in claude.ai's Design format (v1.26.0): <x-dc> markup and a data-dc-script Component, run by the viewer.
+const dcBoard = (markup, component) => `<!doctype html><html><head><meta charset="utf-8"><script src="./support.js"></script></head><body><x-dc>${markup}</x-dc>`
+  + `<script type="text/x-dc" data-dc-script data-props='{}'>${component}</script></body></html>`;
+const TPL = dcBoard('<div style="width:300px;height:200px;background:#efe"><p id="n">{{count}} items</p><button id="add" onClick="{{add}}">add</button>'
+  + '<table><tbody><sc-for list="{{rows}}" as="r"><tr><td>{{r}}</td></tr></sc-for></tbody></table></div>',
+  "class Component extends DCLogic { constructor(p) { super(p); this.state = { count: 2, rows: ['x', 'y'] }; } renderVals() { return { count: this.state.count, rows: this.state.rows, add: () => this.setState({ count: this.state.count + 1 }) }; } }");
 const attacks = { ...ATTACKS, storage: "(localStorage.setItem('k', 'v'), sessionStorage.setItem('s', 'w'), localStorage.getItem('k') + sessionStorage.getItem('s'))" };
 const attackEnds = { ...ATTACK_ENDS, storage: 'gave vw' };
 const CANVAS = {
@@ -31,6 +37,8 @@ const CANVAS = {
     'Far.dc.html': { x: 0, y: 6000, w: 300, h: 200, title: 'Far away' },
     'Gone.dc.html': { x: 400, y: 400, w: 300, h: 200, title: 'Not saved' },
     'Off.dc.html': { x: 1e9, y: 0, w: 300, h: 200, title: 'Off canvas' },
+    'Raw.dc.html': { x: 0, y: 1000, w: 300, h: 200, title: 'Raw template' },
+    'Imp.dc.html': { x: 400, y: 1000, w: 300, h: 200, title: 'With imports' },
   },
   notes: {
     t: { kind: 'title1', text: 'Section heading', x: 0, y: -120, maxW: 1100 },
@@ -43,7 +51,9 @@ const designFiles = {
   'index.html': '<!doctype html><script src="artifact-type/app.js"></script>',
   'project/canvas.json': { body: JSON.stringify(CANVAS), type: 'application/json' },
   'project/Main.dc.html': board('Main'),
-  'project/Tpl.dc.html': board('Tpl', '<p>{{count}} items</p>'),
+  'project/Tpl.dc.html': TPL,
+  'project/Raw.dc.html': board('Raw', '<p>{{count}} items</p>'),
+  'project/Imp.dc.html': dcBoard('<x-import component-from-global-scope="A.B"></x-import><p>{{a}}</p>', "class Component extends DCLogic { renderVals() { return { a: 'imp' }; } }"),
   'project/Pics.dc.html': board('Pics', '<img src="/_blob/abc">'),
   'project/Hostile.dc.html': hostileHtml(attacks),
   'project/Far.dc.html': board('Far'),
@@ -54,7 +64,7 @@ const OLD = '1794700000-0abc';
 const oldCanvas = { v: 3, title: 'Mockups', boards: { 'Early.dc.html': { x: 0, y: 0, w: 300, h: 200, title: 'Only in the first version' } } };
 const pages = {
   [U(1)]: { title: 'Mockups', live: LIVE, history: [OLD, LIVE], versions: {
-    [OLD]: { files: { 'index.html': designFiles['index.html'], 'project/canvas.json': { body: JSON.stringify(oldCanvas), type: 'application/json' }, 'project/Early.dc.html': board('Early') } },
+    [OLD]: { files: { 'index.html': designFiles['index.html'], 'project/canvas.json': { body: JSON.stringify(oldCanvas), type: 'application/json' }, 'project/Early.dc.html': TPL } },
     [LIVE]: { files: designFiles },
   } },
   [U(2)]: { title: 'Bare design', live: LIVE, versions: { [LIVE]: { files: { 'index.html': '<!doctype html><script src="artifact-type/app.js"></script>' } } } },
@@ -140,7 +150,12 @@ async function writeOut(zip) {
     check(`${label}: a far board has no frame yet`, await page.locator('.design-board', { hasText: 'Far away' }).locator('iframe').count() === 0);
     await page.locator('.design-board', { hasText: 'Far away' }).scrollIntoViewIfNeeded();
     check(`${label}: and gets one when scrolled to`, await waitLog('BOARD Far'));
-    check(`${label}: template badge`, (await page.locator('.design-board', { hasText: 'Templated' }).locator('.board-badge').allTextContents()).includes("Uses claude.ai's templates; shown as saved"));
+    const tplFrame = () => { const f = page.locator('.design-board', { hasText: 'Templated' }).locator('iframe').contentFrame(); return isHosted ? f.locator('iframe').contentFrame() : f; };
+    const boardBadges = async name => page.locator('.design-board', { hasText: name }).locator('.board-badge').allTextContents();
+    check(`${label}: template badge`, (await boardBadges('Templated')).length === 0
+      && (await boardBadges('Raw template')).includes("Uses claude.ai's templates; shown as saved")
+      && (await boardBadges('With imports')).includes('Uses design components not in this export; shown without them'),
+      JSON.stringify([await boardBadges('Templated'), await boardBadges('Raw template'), await boardBadges('With imports')]));
     check(`${label}: images badge`, (await page.locator('.design-board', { hasText: 'With pictures' }).locator('.board-badge').allTextContents()).includes('Images not in this export'));
     check(`${label}: a board not saved is a tile`, (await page.locator('.design-board', { hasText: 'Not saved' }).textContent()).includes("Not in the viewer's files"));
     const note = page.locator('.design-note', { hasText: 'A sticky note' });
@@ -408,7 +423,16 @@ async function writeOut(zip) {
     // Interact: v1.23.0's canvas. Boards take the mouse; a plain wheel moves the canvas, no zoom.
     const pressed = await page.locator('.canvas-modes button.canvas-mode').evaluateAll(bs => bs.map(b => `${b.dataset.mode}:${b.getAttribute('aria-pressed')}`)).catch(() => []);
     check(`${label}: canvas: Interact is pressed, boards take the mouse again`, pressed.join() === 'interact:true,move:false' && (await framePE()) === 'auto', JSON.stringify([pressed, await framePE()]));
+    // The templated board runs (v1.26.0): its frame (inside the guard frame when hosted) shows filled holes and rows.
     await upTo('125%');
+    await bring('Templated');
+    await tplFrame().locator('#n').waitFor({ timeout: 3000 }).catch(() => {});
+    const tplText = await tplFrame().locator('body').innerText({ timeout: 2000 }).catch(() => '');
+    check(`${label}: templated board renders`, await tplFrame().locator('#n').textContent({ timeout: 2000 }).catch(() => '') === '2 items'
+      && await tplFrame().locator('tr').count() === 2 && !tplText.includes('{{'), JSON.stringify(tplText));
+    await bring('Templated');
+    await tplFrame().locator('#add').click({ timeout: 2000 }).catch(() => {});
+    check(`${label}: templated board is interactive`, await tplFrame().locator('#n').textContent({ timeout: 2000 }).catch(() => '') === '3 items');
     await bring('Templated');
     const beforePlain = await level();
     const gap = await boxOf('Templated');
@@ -511,6 +535,8 @@ async function writeOut(zip) {
     await page.locator('#page-from select').selectOption({ label: 'v1' }, { timeout: 3000 }).catch(() => {});
     await page.locator('.design-board', { hasText: 'Only in the first version' }).waitFor({ timeout: 4000 }).catch(() => {});
     check(`${label}: an older version shows its own canvas`, await page.locator('.design-board', { hasText: 'Only in the first version' }).count() === 1 && await page.locator('.design-board', { hasText: 'Home A' }).count() === 0);
+    const oldBadges = await page.locator('#page-badges .badge').allTextContents();
+    check(`${label}: page badge only for boards shown as saved`, oldBadges.includes('Design canvas') && !oldBadges.includes('some boards need claude.ai'), oldBadges.join('|'));
     check(`${label}: canvas: the mode survives a version switch`, (await mode()).join() === 'interact', JSON.stringify(await mode()));
     // One small board: the canvas is smaller than the window at Fit, and a plain wheel in Move still keeps the point
     // under the pointer.

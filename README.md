@@ -425,6 +425,10 @@ See [USAGE.md](USAGE.md) for full CLI documentation, and [docs/WASM_REPLAY_APPRO
 
 ## Changelog
 
+### v1.26.0
+
+- **Design boards built on claude.ai's templates now work offline** - A Design board that fills in placeholders such as `{{count}}`, repeats lists and shows or hides parts used to show its raw placeholders in the viewer. It now looks as it does on claude.ai, tables included, and in Interact mode or Open alone you can use it: buttons, checkboxes, typing, timers. A board's state starts fresh whenever it is rebuilt (zoomed far out, scrolled far away, Open alone and back). Components from a design system (`<x-import>`) aren't drawn, and the board says so. Older archives get this when their viewer is rebuilt with `build_viewer.js --force`.
+
 ### v1.25.7
 
 - **Versions saved counts files only** - The Done screen's count of artifact versions saved no longer includes Claude Docs documents, which have no files to save.

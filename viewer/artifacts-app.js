@@ -939,16 +939,20 @@
     }
     const DESIGN_CANVAS_FILE = 'project/canvas.json';
 
-    // In place of "needs claude.ai to run": Design canvas, and whether some boards need claude.ai's templates.
+    // In place of "needs claude.ai to run": Design canvas, and whether some boards need claude.ai's templates (a board
+    // in the Design format runs them here since v1.26.0, so only a templated board in no known format counts).
     function canvasBadges(layout, texts) {
       const ours = new Set(['needs claude.ai to run', 'Design canvas', 'some boards need claude.ai']);
       const keep = [...pageBadges.children].filter(b => !ours.has(b.textContent));
-      const templated = layout.boards.some(b => b.held && boardFlags(texts.get(b.path)).templated);
+      const templated = layout.boards.some(b => b.held && boardFlags(texts.get(b.path)).templated && !isDcBoard(texts.get(b.path)));
       pageBadges.replaceChildren(badge('Design canvas'), ...(templated ? [badge('some boards need claude.ai')] : []), ...keep);
     }
 
+    // A board's sandboxed document: a Design-format board gets the template runtime (dcBoardDoc), any other the
+    // artifact page's document unchanged.
     function boardDoc(b, payload, texts) {
-      return artifactPreviewDoc(texts.get(b.path), b.path, payload).srcdoc;
+      const text = texts.get(b.path);
+      return isDcBoard(text) ? dcBoardDoc(text, b.path, payload) : artifactPreviewDoc(text, b.path, payload).srcdoc;
     }
 
     // canvasPage's wrap: the canvas in a window (div.design-view, v1.23.2) as tall as #page-body, moved by a transform,
@@ -1009,8 +1013,10 @@
         const body = el('div', 'board-body');
         let holder = null;
         if (b.held) {
-          const flags = boardFlags(texts.get(b.path));
-          if (flags.templated) head.append(el('span', 'board-badge', "Uses claude.ai's templates; shown as saved"));
+          const text = texts.get(b.path);
+          const flags = boardFlags(text);
+          if (flags.templated && !isDcBoard(text)) head.append(el('span', 'board-badge', "Uses claude.ai's templates; shown as saved"));
+          if (dcImports(text)) head.append(el('span', 'board-badge', 'Uses design components not in this export; shown without them'));
           if (flags.blobs) head.append(el('span', 'board-badge', 'Images not in this export'));
           holder = el('div', 'board-frame');
           body.append(holder);
