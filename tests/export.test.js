@@ -5592,6 +5592,57 @@ test('replay: stops at the first opaque command on a file and never resumes', ()
   assert.match(warnings[0].message, /2 commands/);
 });
 
+test('replay: a whole rewrite after opaque commands ends them: no warning, and later swaps replay', () => {
+  const pyFix = (id) => use(id, 'bash_tool', { command: "python3 -c \"import re;s=open('/h/p.html').read();open('/h/p.html','w').write(re.sub('c','d',s))\"" });
+  for (const rewrite of [
+    use('w2', 'Write', { file_path: '/h/p.html', content: 'x c\n' }),
+    use('w2', 'create_file', { path: '/h/p.html', file_text: 'x c\n' }),
+    use('w2', 'bash_tool', { command: "cat > /h/p.html << 'E'\nx c\nE" }),
+  ]) {
+    const data = turns(
+      [use('w', 'Write', { file_path: '/h/p.html', content: 'a c\n' })],
+      [pyFix('py')],
+      [rewrite],
+      [use('s', 'bash_tool', { command: "sed -i 's/x/y/' /h/p.html" })],
+    );
+    const want = rewrite.name === 'bash_tool' ? 'y c' : 'y c\n';
+    bothReplay(data, 'p.html', want);
+    const { warnings, replayed } = opaqueAfterReplay(data);
+    assert.deepStrictEqual([...replayed], ['s|/h/p.html'], rewrite.name);
+    assert.strictEqual(warnings.length, 0, rewrite.name);
+  }
+});
+
+test('replay: commands on a file before the Write that makes it give no warning', () => {
+  const data = turns(
+    [use('py', 'bash_tool', { command: "cd /h && python3 - <<'E'\nimport re\nopen('r.md','w').write(re.sub('a','b','a'))\nE" })],
+    [use('w', 'Write', { file_path: '/h/r.md', content: 'final\n' })],
+  );
+  bothReplay(data, 'r.md', 'final\n');
+  assert.strictEqual(opaqueAfterReplay(data).warnings.length, 0);
+});
+
+test('replay: a failed rewrite, or an opaque command after the rewrite, still warns', () => {
+  const pyFix = (id) => use(id, 'bash_tool', { command: "python3 -c \"import re;s=open('/h/p.html').read();open('/h/p.html','w').write(re.sub('c','d',s))\"" });
+  const failed = turns(
+    [use('w', 'Write', { file_path: '/h/p.html', content: 'a c\n' })],
+    [pyFix('py')],
+    [use('w2', 'Write', { file_path: '/h/p.html', content: 'x c\n' }), result('w2', true)],
+  );
+  bothReplay(failed, 'p.html', 'a c\n');
+  assert.strictEqual(opaqueAfterReplay(failed).warnings.length, 1);
+  const after = turns(
+    [use('w', 'Write', { file_path: '/h/p.html', content: 'a c\n' })],
+    [pyFix('py1'), use('w2', 'Write', { file_path: '/h/p.html', content: 'x c\n' }), pyFix('py2')],
+    [use('s', 'bash_tool', { command: "sed -i 's/x/y/' /h/p.html" })],
+  );
+  bothReplay(after, 'p.html', 'x c\n');
+  const { warnings, replayed } = opaqueAfterReplay(after);
+  assert.strictEqual(replayed.size, 0);
+  assert.strictEqual(warnings.length, 1);
+  assert.match(warnings[0].message, /2 commands/);
+});
+
 test('replay: a copy to outputs or a read does not stop a later replay', () => {
   const data = turns(
     [use('w', 'Write', { file_path: '/h/p.html', content: 'a\n' })],
@@ -6139,7 +6190,7 @@ test('populateConversationFolder: a draft whose folder was delivered afterwards 
   assert.deepStrictEqual(Array.from(c.notes).map((n) => `${n.type}:${n.filename}`).sort(), ['draft_superseded:draft.html', 'helper_script:tool.py']);
 });
 
-test('a delivery or presentation before a later change of any kind replaces nothing, and the warning stays', async () => {
+test('a delivery or presentation before a later change of any kind replaces nothing, and the warning stays unless a whole text follows', async () => {
   const send = (id, p, uuid) => [use(id, 'SendUserFile', { files: [p] }), { type: 'tool_result', tool_use_id: id, name: 'SendUserFile', content: [], file_deliveries: [{ file_uuid: uuid, path: p }] }];
   const show = (id, p, uuid) => [use(id, 'present_files', { filepaths: [p] }), { type: 'tool_result', tool_use_id: id, name: 'present_files', content: [{ type: 'local_resource', file_path: p, uuid }] }];
   const strip = (v) => String(v && v.content !== undefined ? v.content : v).replace(/^\uFEFF/, '');
@@ -6161,7 +6212,9 @@ test('a delivery or presentation before a later change of any kind replaces noth
     assert.strictEqual(strip(written['artefacts/page_v2.html']), final, label);
     if (saving === send) assert.strictEqual(strip(written['artefacts/page_delivered.html']), 'SAVED', label);
     else assert.strictEqual(asked.length, 0, label + ': an earlier presentation of an off file is not downloaded');
-    assert.strictEqual(Array.from(output.errorCollector.warnings).filter((w) => w.type === 'artifact_opaque_mutation').length, 1, label);
+    // A heredoc writes the whole text after the cp, so nothing is left unknown; an Edit is not a whole text.
+    const wantWarnings = label.endsWith('heredoc') ? 0 : 1;
+    assert.strictEqual(Array.from(output.errorCollector.warnings).filter((w) => w.type === 'artifact_opaque_mutation').length, wantWarnings, label);
   }
 });
 

@@ -425,6 +425,10 @@ See [USAGE.md](USAGE.md) for full CLI documentation, and [docs/WASM_REPLAY_APPRO
 
 ## Changelog
 
+### v1.26.2
+
+- **No false script warning after Claude rewrites a file** - When a bash or Python command changed a file the export can't follow, and Claude later wrote the whole file again (`Write`, `create_file`, a heredoc), the export still warned that the file might be out of date, though its saved text was Claude's final one. A whole rewrite now makes the file known again: the earlier commands no longer warn, and later simple edits (`sed -i`, appends, Python text swaps) are replayed again.
+
 ### v1.26.1
 
 - **Clearer advice on the artifact list warnings** - When claude.ai's quick list missed some artifacts and the export found them by paging, `errors.txt` gave the advice for an artifact that wasn't saved. It now says they are saved and only their card pictures are missing. A list that couldn't be read in full gets its own advice: compare `index.md` with claude.ai/artifacts.

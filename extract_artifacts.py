@@ -1520,7 +1520,9 @@ def extract_artifacts(data: dict, warnings: list[Warning], names: Optional[dict]
     results_by_id = {b.get("tool_use_id"): b for m in messages for b in (m.get("content") or [])
                      if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id")}
 
+    # A whole text after commands the replay couldn't follow makes the file known again.
     def set_content(key: str, content: str, basename: str, missing_newline: bool = False) -> None:
+        opaque.discard(key)
         s = state.get(key)
         if s is None:
             state[key] = ArtifactState(current=content, basename=basename, missing_newline=missing_newline)
