@@ -874,9 +874,37 @@ function detectOpaqueMutations(data, errorCollector, { replayed = new Set(), ind
     }
   }
 
+  // A whole text written after a command (create_file, Write, rewrite, a heredoc; as extractArtifacts sets it,
+  // so a failed file tool doesn't count and a failed bash heredoc does) replaces what the command did: commands
+  // before a file's last whole text are dropped. One in the same command as the heredoc stays.
+  const failedIds = failedToolUseIds(messages);
+  const lastWhole = new Map();  // normalized path -> [msgIndex, blockIndex]
+  for (let mi = 0; mi < messages.length; mi++) {
+    const content = messages[mi].content || [];
+    for (let bi = 0; bi < content.length; bi++) {
+      const block = content[bi];
+      if (!block || block.type !== 'tool_use') continue;
+      const input = block.input || {};
+      const paths = [];
+      if (isBashTool(block.name)) {
+        for (const match of heredocMatches(input.command || '')) if (heredocBody(match)) paths.push(heredocPath(match));
+      } else if (!failedIds.has(block.id)) {
+        if (block.name === 'Write' && input.file_path && input.content) paths.push(input.file_path);
+        else if (block.name === 'create_file' && input.path && input.file_text) paths.push(input.path);
+        else if ((block.name === 'rewrite' || block.name === 'create_or_overwrite') && input.path && (input.file_text || input.content)) paths.push(input.path);
+      }
+      for (const p of paths) lastWhole.set(normalizeSandboxPath(p), [mi, bi]);
+    }
+  }
+  const replacedLater = (om) => {
+    const w = lastWhole.get(normalizeSandboxPath(om.artifactPath));
+    return !!w && (w[0] > om.msgIndex || (w[0] === om.msgIndex && w[1] > om.blockIndex));
+  };
+
   // One entry per file: all its commands merged and counted.
   const byFile = new Map();
-  for (const om of opaqueMutations) {
+  const kept = opaqueMutations.filter((m) => !replacedLater(m));
+  for (const om of kept) {
     const own = Object.prototype.hasOwnProperty.call(index, om.artifactPath) ? index[om.artifactPath] : null;
     let entry = byFile.get(om.artifactPath);
     if (!entry) {
@@ -893,7 +921,7 @@ function detectOpaqueMutations(data, errorCollector, { replayed = new Set(), ind
     for (const c of om.candidates || []) if (!entry.candidates.includes(c)) entry.candidates.push(c);
   }
 
-  return { opaqueMutations, byFile };
+  return { opaqueMutations: kept, byFile };
 }
 
 // The file tools that change a file at its path (input.path or input.file_path), by name.

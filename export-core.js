@@ -1857,7 +1857,8 @@ const READ_FILE_TOOLS = new Set(['view', 'Read', 'read_file', 'Glob', 'Grep', 'L
 // replayed, when given (a Set), gets toolUseId + '|' + path for each bash edit replayed: a literal
 // sed -i, cat >> or Python text swap (literalSwapCommand) on a file whose text is known, that is, created in the chat
 // with every change since replayed. From a file's first bash command that isn't replayed
-// (commandTouches), none is replayed for it again.
+// (commandTouches), none is replayed for it again until a whole text for it (create_file, Write, a heredoc, ...)
+// makes it known again.
 function extractArtifacts(data, errorCollector = null, index = null, replayed = null) {
   const artifacts = {};
   const messages = getMessageChain(data);
@@ -1912,7 +1913,10 @@ function extractArtifacts(data, errorCollector = null, index = null, replayed = 
 
   // missingNewline: the text is a heredoc's body, which in the file ends with a newline the
   // export leaves out. An append puts it back first.
+  // A whole text after commands the replay couldn't follow makes the file known again: those commands and
+  // the edits skipped before it no longer matter.
   function setContent(key, content, basename, missingNewline = false) {
+    if (opaque.delete(key)) { delete skipped[key]; delete skippedAt[key]; }
     if (!state[key]) {
       state[key] = { current: content, basename, versions: [], versionMsgs: [], editedThisTurn: true, missingNewline };
     } else {
