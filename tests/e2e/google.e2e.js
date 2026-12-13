@@ -13,6 +13,9 @@ const CHAT = 'abababab-0000-4000-8000-000000000001';
 const DOC = '1GoodDocAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 const LOCKED = '1LockedDocBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
 const DOCX = Buffer.concat([Buffer.from('PK\u0003\u0004'), Buffer.alloc(2048, 7)]);
+const PDF = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(1024, 9)]);
+const MD = Buffer.from('# Town Hall Notes\n\nNew location.\n');
+const BODY = { docx: [DOCX, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'], pdf: [PDF, 'application/pdf'], md: [MD, 'text/markdown; charset=utf-8'] };
 const reply = (id, body, isError = false) => ({ type: 'tool_result', tool_use_id: id, is_error: isError, content: [{ type: 'text', text: JSON.stringify(body) }] });
 const chat = {
   uuid: CHAT, name: 'Town hall notes', model: 'claude-x', created_at: '2026-12-12T00:00:00Z', updated_at: '2026-12-12T00:00:00Z', settings: {}, current_leaf_message_uuid: 'm2',
@@ -56,8 +59,11 @@ const chat = {
       const cookie = (await r.request().allHeaders()).cookie || '';
       seen.push({ host: 'docs', locked: u.includes(LOCKED), cookie: /SID=signed-in/.test(cookie), authuser: (/authuser=(\d)/.exec(u) || [, ''])[1] });
       if (!/SID=signed-in/.test(cookie) || u.includes(LOCKED)) return r.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>Sign in</title>accounts.google.com' });
-      return r.fulfill({ status: 200, contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        headers: { 'content-disposition': `attachment; filename="x.docx"; filename*=UTF-8''${encodeURIComponent('Town Hall Notes – Dec 10.docx')}` }, body: DOCX });
+      const format = (/[?&]format=(\w+)/.exec(u) || [])[1];
+      seen.push({ host: 'docs', format });
+      if (!BODY[format]) return r.fulfill({ status: 400, contentType: 'text/html', body: 'bad format' });
+      return r.fulfill({ status: 200, contentType: BODY[format][1],
+        headers: { 'content-disposition': `attachment; filename="x.${format}"; filename*=UTF-8''${encodeURIComponent(`Town Hall Notes – Dec 10.${format}`)}` }, body: BODY[format][0] });
     });
     const claude = await ctx.newPage();
     await claude.goto(`https://claude.ai/chat/${CHAT}`);
@@ -84,7 +90,9 @@ const chat = {
       return o;
     }, fs.readFileSync(await dl.path()).toString('base64'));
     const saved = Object.keys(files).filter((k) => k.startsWith('google/'));
-    check('the Google Doc is saved in google/ under the name Google gives it', saved.join() === 'google/Town_Hall_Notes_Dec_10.docx', saved.join());
+    check('the Google Doc is saved in google/ in the default formats, under the name Google gives it', saved.sort().join() === 'google/Town_Hall_Notes_Dec_10.docx,google/Town_Hall_Notes_Dec_10.md,google/Town_Hall_Notes_Dec_10.pdf', saved.join());
+    const pdf = files['google/Town_Hall_Notes_Dec_10.pdf'];
+    check('the PDF and Markdown are the bytes Google served', pdf && pdf.size === PDF.length && files['google/Town_Hall_Notes_Dec_10.md'].size === MD.length, JSON.stringify(pdf));
     const doc = files['google/Town_Hall_Notes_Dec_10.docx'];
     check('its bytes are the file Google served', doc && doc.size === DOCX.length && doc.head.join() === '80,75,3,4', JSON.stringify(doc));
     check('the request to docs.google.com carried the Google sign-in cookie', seen.some((s) => s.host === 'docs' && !s.locked && s.cookie), JSON.stringify(seen));

@@ -3601,16 +3601,29 @@ async function saveWebImages(folder, data, errorCollector, onProgress = null) {
 // redirects to a one-time address on googleusercontent.com, so redirects are followed. A file is the file as it
 // is now, not as it was in the chat. When Google sends a page instead (the default account has no access), the
 // next signed-in accounts are tried (authuser=1..3). Saved in google/; a failure is a google_file warning.
-const GOOGLE_EXPORTS = {
-  document: { label: 'Google Doc', ext: 'docx', path: (id) => `document/d/${id}/export?format=docx` },
-  spreadsheets: { label: 'Google Sheet', ext: 'xlsx', path: (id) => `spreadsheets/d/${id}/export?format=xlsx` },
-  presentation: { label: 'Google Slides', ext: 'pptx', path: (id) => `presentation/d/${id}/export/pptx` },
+// The formats each kind can be saved in (Settings > Google files), in the order they are saved and listed.
+const GOOGLE_FORMATS = {
+  document: { label: 'Google Doc', options: ['docx', 'pdf', 'md', 'odt', 'txt'], defaults: ['docx', 'pdf', 'md'], path: (id, f) => `document/d/${id}/export?format=${f}` },
+  spreadsheets: { label: 'Google Sheet', options: ['xlsx', 'pdf', 'ods'], defaults: ['xlsx', 'pdf'], path: (id, f) => `spreadsheets/d/${id}/export?format=${f}` },
+  presentation: { label: 'Google Slides', options: ['pptx', 'pdf', 'odp', 'txt'], defaults: ['pptx', 'pdf'], path: (id, f) => `presentation/d/${id}/export/${f}` },
 };
+const GOOGLE_ZIP_FORMATS = new Set(['docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp']);
 const GOOGLE_FILE_MAX_BYTES = 100 * 1024 * 1024;
 const GOOGLE_FILE_TIMEOUT = 60000;
 const GOOGLE_ACCOUNTS = [null, 1, 2, 3];
 const googleFileLink = (f) => `https://docs.google.com/${f.kind}/d/${f.id}/edit`;
 const googleFileHow = (f) => (f.made && f.edited ? 'made and edited' : f.made ? 'made' : 'edited');
+
+// settings.googleFormats as the export uses it: each kind's chosen formats among its options, in their order; a kind
+// the setting doesn't give as a list gets its defaults. An empty list means none.
+function googleFormatsOf(setting) {
+  const out = {};
+  for (const [kind, k] of Object.entries(GOOGLE_FORMATS)) {
+    const chosen = setting && typeof setting === 'object' ? setting[kind] : undefined;
+    out[kind] = Array.isArray(chosen) ? k.options.filter((o) => chosen.includes(o)) : k.defaults.slice();
+  }
+  return out;
+}
 
 // The file name Google gives a download (Content-Disposition), without its extension; '' if none.
 function googleDownloadName(header) {
@@ -3619,11 +3632,13 @@ function googleDownloadName(header) {
   const star = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(h);
   if (star) { try { name = decodeURIComponent(star[1].trim()); } catch (e) { name = ''; } }
   if (!name) { const plain = /filename\s*=\s*"([^"]*)"/i.exec(h) || /filename\s*=\s*([^;]+)/i.exec(h); name = plain ? plain[1].trim() : ''; }
-  return name.replace(/\.(docx|xlsx|pptx)$/i, '');
+  return name.replace(/\.[A-Za-z0-9]{2,5}$/, '');
 }
 
-async function fetchGoogleExport(f, account) {
-  const base = `https://docs.google.com/${GOOGLE_EXPORTS[f.kind].path(f.id)}`;
+// One format of a Google file, from its export link with the browser's sign-in. Throws an error with final set when
+// trying another account can't help.
+async function fetchGoogleExport(f, format, account) {
+  const base = `https://docs.google.com/${GOOGLE_FORMATS[f.kind].path(f.id, format)}`;
   const url = account === null ? base : `${base}${base.includes('?') ? '&' : '?'}authuser=${account}`;
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), GOOGLE_FILE_TIMEOUT) : null;
@@ -3632,8 +3647,12 @@ async function fetchGoogleExport(f, account) {
     if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { final: true });
     const bytes = new Uint8Array(await res.arrayBuffer());
     if (bytes.length > GOOGLE_FILE_MAX_BYTES) throw Object.assign(new Error(`larger than ${GOOGLE_FILE_MAX_BYTES / 1024 / 1024} MB`), { final: true });
-    // docx, xlsx and pptx are ZIP files: anything else is a page (sign-in, no access, an error).
-    if (!(bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b)) throw new Error('Google sent a page instead of the file (no access with the Google accounts signed in to Chrome, or the file is gone)');
+    // A page (sign-in, no access, an error) instead of the file: ZIP-based formats start with PK, a PDF with %PDF,
+    // and text is anything but an HTML page.
+    const head = String.fromCharCode(...bytes.slice(0, 512));
+    const ok = GOOGLE_ZIP_FORMATS.has(format) ? bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b
+      : format === 'pdf' ? head.startsWith('%PDF') : !/^\s*<(!doctype|html)/i.test(head);
+    if (!ok) throw new Error('Google sent a page instead of the file (no access with the Google accounts signed in to Chrome, or the file is gone)');
     const get = (h) => (res.headers && res.headers.get ? res.headers.get(h) : null);
     return { bytes, name: googleDownloadName(get('content-disposition')) };
   } catch (e) {
@@ -3644,38 +3663,47 @@ async function fetchGoogleExport(f, account) {
   }
 }
 
-// Returns [{ kind, id, title, made, edited, link, path }]: path is 'google/<name>.<ext>', or null when not saved.
-async function saveGoogleFiles(folder, data, errorCollector, onProgress = null) {
+// Returns [{ kind, id, title, made, edited, link, name, saved: [{ format, path }], failed: [formats], none }]: none when
+// Settings chose no format for its kind. The first format finds the account that has the file; the others use it.
+async function saveGoogleFiles(folder, data, errorCollector, onProgress = null, formats = googleFormatsOf(settings.googleFormats)) {
   const files = googleFilesOf(data);
   if (!files.length) return [];
   const allowed = await webImagesAllowed();
   const taken = new Set();
   const out = [];
   for (const [i, f] of files.entries()) {
-    const kind = GOOGLE_EXPORTS[f.kind];
+    const kind = GOOGLE_FORMATS[f.kind];
     const link = googleFileLink(f);
     const shown = f.title || `${kind.label} ${f.id.slice(0, 8)}`;
-    const entry = { ...f, link, path: null };
+    const entry = { ...f, link, name: shown, saved: [], failed: [], none: false };
     out.push(entry);
+    const wanted = formats[f.kind] || [];
+    if (!wanted.length) { entry.none = true; continue; }
     if (!allowed) {
       errorCollector.addWarning('google_file', shown, `${kind.label} ${googleFileHow(f)} in this chat not saved: Claude Takeout may not fetch from other sites.`, { path: link, note: 'No permission to fetch from other sites' });
       continue;
     }
     if (onProgress) onProgress(15, 100, `Saving Google files: ${i + 1} of ${files.length}`);
-    let got = null, error = null;
-    for (const account of GOOGLE_ACCOUNTS) {
-      try { got = await fetchGoogleExport(f, account); break; } catch (e) { error = e; if (e && e.final) break; }
+    let got = null, error = null, account = null;
+    for (const a of GOOGLE_ACCOUNTS) {
+      try { got = await fetchGoogleExport(f, wanted[0], a); account = a; break; } catch (e) { error = e; if (e && e.final) break; }
     }
     if (!got) {
       errorCollector.addWarning('google_file', shown, `${kind.label} ${googleFileHow(f)} in this chat not saved: ${error ? error.message : 'unknown error'}`, { path: link, note: `Open it on Google: ${link}` });
       continue;
     }
-    const base = safeFileTitle(got.name) || safeFileTitle(f.title) || `Google_${f.id.slice(0, 8)}`;
-    let name = `${base}.${kind.ext}`;
-    for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${base}_${n}.${kind.ext}`;
-    taken.add(name.toLowerCase());
-    folder.file(`google/${name}`, got.bytes);
-    entry.path = `google/${name}`;
+    if (got.name) entry.name = got.name;
+    let base = safeFileTitle(got.name) || safeFileTitle(f.title) || `Google_${f.id.slice(0, 8)}`;
+    for (let n = 2; taken.has(base.toLowerCase()); n++) base = `${safeFileTitle(got.name) || safeFileTitle(f.title) || `Google_${f.id.slice(0, 8)}`}_${n}`;
+    taken.add(base.toLowerCase());
+    const keep = (format, bytes) => { folder.file(`google/${base}.${format}`, bytes); entry.saved.push({ format, path: `google/${base}.${format}` }); };
+    keep(wanted[0], got.bytes);
+    for (const format of wanted.slice(1)) {
+      try { keep(format, (await fetchGoogleExport(f, format, account)).bytes); } catch (e) {
+        entry.failed.push(format);
+        errorCollector.addWarning('google_file', shown, `${kind.label} ${googleFileHow(f)} in this chat: ${format.toUpperCase()} not saved: ${e ? e.message : 'unknown error'}`, { path: link, note: `Open it on Google: ${link}` });
+      }
+    }
   }
   return out;
 }
@@ -3684,10 +3712,14 @@ function googleReadmeLines(entries) {
   if (!entries || !entries.length) return [];
   const lines = ['', '---', '', `## Google files (${entries.length})`, ''];
   for (const e of entries) {
-    const kind = GOOGLE_EXPORTS[e.kind];
+    const label = GOOGLE_FORMATS[e.kind].label;
     const open = `[open on Google](${mdUrl(e.link)})`;
-    if (e.path) lines.push(`- [${mdLinkText(e.path.slice('google/'.length))}](${encodePath(e.path)}) - ${kind.label} ${googleFileHow(e)} in this chat, as it was at the export · ${open}`);
-    else lines.push(`- **${escapeMarkdown(e.title || `${kind.label} ${e.id.slice(0, 8)}`)}** - ${kind.label} ${googleFileHow(e)} in this chat, not saved (see errors.txt) · ${open}`);
+    const what = `**${escapeMarkdown(e.name)}** - ${label} ${googleFileHow(e)} in this chat`;
+    if (e.none) lines.push(`- ${what}, not downloaded (no formats chosen in Settings) · ${open}`);
+    else if (e.saved.length) {
+      const parts = [...e.saved.map((x) => `[${x.format.toUpperCase()}](${encodePath(x.path)})`), ...e.failed.map((x) => `${x.toUpperCase()} not saved (see errors.txt)`)];
+      lines.push(`- ${what}, as it was at the export: ${parts.join(' · ')} · ${open}`);
+    } else lines.push(`- ${what}, not saved (see errors.txt) · ${open}`);
   }
   return lines;
 }
@@ -7939,6 +7971,7 @@ document.getElementById('chatRetry').addEventListener('click', () => scheduleRef
 
 const defaultSettings = {
   filenameStyle: 'title',
+  googleFormats: googleFormatsOf(null),  // Settings > Google files: the formats each kind of Google file is saved in
   includeThinking: true,
   megaZipScope: 'all',  // 'all' | 'changes': what Export selected exports (main screen)
   megaFormat: 'folder',  // 'folder' | 'zip': where Export selected goes (main screen)
@@ -8029,6 +8062,13 @@ function applySettings() {
   document.getElementById('filenameStyle').value = settings.filenameStyle;
   document.getElementById('includeThinking').checked = settings.includeThinking;
   document.getElementById('showShortcuts').checked = settings.showShortcuts;
+  const formats = googleFormatsOf(settings.googleFormats);
+  for (const [kind, k] of Object.entries(GOOGLE_FORMATS)) {
+    for (const format of k.options) {
+      const box = document.getElementById(`gf-${kind}-${format}`);
+      if (box) box.checked = formats[kind].includes(format);
+    }
+  }
 
   // Side panel checkbox (may not exist in all views)
   const sidePanelCheckbox = document.getElementById('useSidePanel');
@@ -8085,6 +8125,19 @@ document.getElementById('filenameStyle').addEventListener('change', (e) => {
   settings.filenameStyle = e.target.value;
   saveSettings();
 });
+
+// Settings > Google files: the formats each kind is saved in.
+for (const [kind, k] of Object.entries(GOOGLE_FORMATS)) {
+  for (const format of k.options) {
+    const box = document.getElementById(`gf-${kind}-${format}`);
+    if (!box) continue;
+    box.addEventListener('change', () => {
+      const chosen = k.options.filter((o) => { const b = document.getElementById(`gf-${kind}-${o}`); return b && b.checked; });
+      settings.googleFormats = { ...googleFormatsOf(settings.googleFormats), [kind]: chosen };
+      saveSettings();
+    });
+  }
+}
 
 document.getElementById('includeThinking').addEventListener('change', (e) => {
   settings.includeThinking = e.target.checked;
