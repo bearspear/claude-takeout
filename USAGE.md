@@ -209,7 +209,7 @@ Unzip and you'll see something like this:
 │   ├── booklet_v2.html             ⎬ Per-turn snapshots — see "Per-turn artifact versions" below
 │   └── booklet_v3.html             ⎭
 │
-├── google/                         Google Docs, Sheets and Slides the chat made or edited (.docx, .xlsx, .pptx), as they are now
+├── google/                         Google Docs, Sheets and Slides the chat made or edited, as they are now (Settings > Google files picks the formats)
 │
 ├── attachments/
 │   ├── p01_pasted_notes.txt        Files you pasted into a prompt (prefix = prompt number)
@@ -607,6 +607,7 @@ Click the gear icon to open the Settings screen; the Back arrow returns to where
 | **File names** | `title`, `title_date`, or `date_title`. Applies to single-chat Markdown, Markdown + files and JSON downloads. ZIPs and bulk exports keep their own names. |
 | **Thinking blocks** | Whether to include Claude's `<thinking>` content in the Markdown exports and in a ZIP's `full_chat.md` and `integrated_chat.md`. The `responses/*.full.md` files always include it. |
 | **Web images, card pictures and Google files** | Lets Claude Takeout fetch from other sites: web-search images, artifact card pictures, and the Google Docs, Sheets and Slides a chat made or edited. Those come from `docs.google.com` with your Google sign-in in Chrome; nothing else is sent there. Chrome asks once, during a ZIP export. |
+| **Google files** | The formats each kind is saved in. Docs: DOCX, PDF, MD (default), ODT, TXT. Sheets: XLSX, PDF (default), ODS. Slides: PPTX, PDF (default), ODP, TXT. Untick all of a kind to only list its files with their Google links. |
 | **Open as sidebar** | Use Chrome's side panel instead of the popup, so the export UI stays open while you browse conversations. |
 | **Show keyboard shortcuts** | Show keyboard shortcut hints next to buttons. |
 

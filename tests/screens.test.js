@@ -2225,3 +2225,20 @@ test('a settings change from the other page waits for a running export', async (
   assert.strictEqual(p.fn('settings.megaFormat'), 'zip');
   assert.strictEqual(p.fn('settings.includeThinking'), false);
 });
+
+test('Settings > Google files: the boxes show the formats, defaults first, and a change saves that kind only', async () => {
+  const p = panelOn('https://claude.ai/new', { stored: { exporterSettings: { googleFormats: { spreadsheets: ['pdf'] } } } });
+  await sleep(50);
+  const on = (id) => p.el(id).checked;
+  assert.deepStrictEqual([on('gf-document-docx'), on('gf-document-pdf'), on('gf-document-md'), on('gf-document-odt'), on('gf-document-txt')], [true, true, true, false, false]);
+  assert.deepStrictEqual([on('gf-spreadsheets-xlsx'), on('gf-spreadsheets-pdf'), on('gf-spreadsheets-ods')], [false, true, false]);
+  assert.deepStrictEqual([on('gf-presentation-pptx'), on('gf-presentation-pdf'), on('gf-presentation-odp')], [true, true, false]);
+  p.el('gf-document-md').checked = false;
+  p.el('gf-document-odt').checked = true;
+  p.el('gf-document-odt').handlers.change();
+  await sleep(10);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(p.store.exporterSettings.googleFormats)),
+    { document: ['docx', 'pdf', 'odt'], spreadsheets: ['pdf'], presentation: ['pptx', 'pdf'] });
+  const html = fs.readFileSync(path.join(REPO_DIR, 'popup.html'), 'utf8');
+  for (const id of ['gf-document-docx', 'gf-document-md', 'gf-spreadsheets-ods', 'gf-presentation-txt']) assert.match(html, new RegExp(`id="${id}"`), id);
+});

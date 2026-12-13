@@ -6897,34 +6897,78 @@ const googleFile = (bytes, { name = '', type = 'application/vnd.openxmlformats-o
 });
 const GOOGLE_PAGE = googleFile('<!doctype html><title>Sign in</title> accounts.google.com', { type: 'text/html; charset=utf-8' });
 
-test('an export saves each Google file a chat made or edited in google/, from Google with the browser sign-in, and lists it in the README', async () => {
+// A mock Google answering each export link with bytes of its format: ZIP-based ones start with PK, a PDF with %PDF.
+const googleFormatOf = (url) => (/[?&]format=(\w+)/.exec(url) || /\/export\/(\w+)/.exec(url) || [])[1];
+const googleBytes = (fmt) => (fmt === 'pdf' ? `%PDF-1.4 ${fmt}` : fmt === 'md' || fmt === 'txt' ? `# ${fmt}\n` : `PK\u0003\u0004${fmt}`);
+const missing = () => ({ ok: false, status: 404, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0) });
+
+test('an export saves each Google file a chat made or edited in google/, in the default formats, from Google with the browser sign-in', async () => {
   const calls = [];
   const popup = exportPopup({ routes: [[/^https:\/\/docs\.google\.com\//, (url, opts) => {
     calls.push({ url, credentials: opts && opts.credentials, redirect: opts && opts.redirect });
-    if (url.includes(G_DOC)) return googleFile('PK\u0003\u0004doc', { name: 'Town Hall Notes – Dec 10.docx' })(url);
+    const fmt = googleFormatOf(url);
+    if (url.includes(G_DOC)) return googleFile(googleBytes(fmt), { name: fmt === 'docx' ? 'Town Hall Notes – Dec 10.docx' : '' })(url);
     if (url.includes(G_EDITED) && !/authuser=2/.test(url)) return GOOGLE_PAGE(url);
-    if (url.includes(G_EDITED)) return googleFile('PK\u0003\u0004other', { name: 'Budget notes.docx' })(url);
-    if (url.includes(G_SHEET)) return googleFile('PK\u0003\u0004xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })(url);
-    return { ok: false, status: 404, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0) };
+    if (url.includes(G_EDITED)) return googleFile(googleBytes(fmt), { name: `Budget notes.${fmt}` })(url);
+    if (url.includes(G_SHEET)) return googleFile(googleBytes(fmt))(url);
+    return missing();
   }]] });
   popup.sandbox.chrome.permissions = { contains: async () => true };
   const { written, output } = await runFolder(popup, googleChat());
-  assert.deepStrictEqual(Object.keys(written).filter((n) => n.startsWith('google/')).sort(),
-    ['google/Budget_notes.docx', 'google/Motions_log.xlsx', 'google/Town_Hall_Notes_Dec_10.docx']);
-  assert.strictEqual(Buffer.from(written['google/Town_Hall_Notes_Dec_10.docx']).toString('latin1'), 'PK\u0003\u0004doc');
-  // The export links Google gives, with the sign-in, following the redirect; the other account tried after a page.
+  assert.deepStrictEqual(Object.keys(written).filter((n) => n.startsWith('google/')).sort(), [
+    'google/Budget_notes.docx', 'google/Budget_notes.md', 'google/Budget_notes.pdf',
+    'google/Motions_log.pdf', 'google/Motions_log.xlsx',
+    'google/Town_Hall_Notes_Dec_10.docx', 'google/Town_Hall_Notes_Dec_10.md', 'google/Town_Hall_Notes_Dec_10.pdf']);
+  assert.strictEqual(Buffer.from(written['google/Town_Hall_Notes_Dec_10.pdf']).toString('latin1'), '%PDF-1.4 pdf');
+  // The export links Google gives, with the sign-in, following the redirect; the other accounts are tried after a
+  // page, and the account that worked is kept for the file's other formats.
   assert.ok(calls.every((c) => c.credentials === 'include' && c.redirect === 'follow'));
-  assert.ok(calls.some((c) => c.url === `https://docs.google.com/document/d/${G_DOC}/export?format=docx`));
-  assert.ok(calls.some((c) => c.url === `https://docs.google.com/spreadsheets/d/${G_SHEET}/export?format=xlsx`));
-  assert.ok(calls.some((c) => c.url === `https://docs.google.com/presentation/d/${G_COPY}/export/pptx`));
-  assert.deepStrictEqual(calls.filter((c) => c.url.includes(G_EDITED)).map((c) => (/authuser=(\d)/.exec(c.url) || [, 'default'])[1]), ['default', '1', '2']);
+  for (const url of [`document/d/${G_DOC}/export?format=docx`, `document/d/${G_DOC}/export?format=pdf`, `document/d/${G_DOC}/export?format=md`,
+    `spreadsheets/d/${G_SHEET}/export?format=xlsx`, `spreadsheets/d/${G_SHEET}/export?format=pdf`, `presentation/d/${G_COPY}/export/pptx`]) {
+    assert.ok(calls.some((c) => c.url === `https://docs.google.com/${url}`), url);
+  }
+  assert.deepStrictEqual(calls.filter((c) => c.url.includes(G_EDITED)).map((c) => `${googleFormatOf(c.url)}:${(/authuser=(\d)/.exec(c.url) || [, 'default'])[1]}`),
+    ['docx:default', 'docx:1', 'docx:2', 'pdf:2', 'md:2']);
+  assert.deepStrictEqual(calls.filter((c) => c.url.includes(G_COPY)).length, 1, 'a file Google refuses is not asked again for its other formats');
   const warnings = plain(output.errorCollector.warnings.filter((w) => w.type !== 'export_health').map((w) => [w.type, w.filename]));
   assert.deepStrictEqual(warnings, [['google_file', 'Copy of deck']]);
   const readme = docText(written, 'README.md');
   assert.match(readme, /## Google files \(4\)/);
-  assert.ok(readme.includes(`- [Town_Hall_Notes_Dec_10.docx](google/Town_Hall_Notes_Dec_10.docx) - Google Doc made and edited in this chat, as it was at the export · [open on Google](https://docs.google.com/document/d/${G_DOC}/edit)`), readme);
+  assert.ok(readme.includes(`- **Town Hall Notes – Dec 10** - Google Doc made and edited in this chat, as it was at the export: [DOCX](google/Town_Hall_Notes_Dec_10.docx) · [PDF](google/Town_Hall_Notes_Dec_10.pdf) · [MD](google/Town_Hall_Notes_Dec_10.md) · [open on Google](https://docs.google.com/document/d/${G_DOC}/edit)`), readme);
   assert.ok(readme.includes(`- **Copy of deck** - Google Slides made in this chat, not saved (see errors.txt) · [open on Google](https://docs.google.com/presentation/d/${G_COPY}/edit)`), readme);
   assert.match(docText(written, 'errors.txt'), /Copy of deck[\s\S]*HTTP 404[\s\S]*File > Download/);
+});
+
+test('googleFormatsOf keeps the formats Settings may choose, in a fixed order, and the defaults for a kind it lacks', () => {
+  const f = fn('googleFormatsOf');
+  assert.deepStrictEqual(plain(f(undefined)), { document: ['docx', 'pdf', 'md'], spreadsheets: ['xlsx', 'pdf'], presentation: ['pptx', 'pdf'] });
+  assert.deepStrictEqual(plain(f({ document: ['md', 'bogus', 'docx', 'md'], spreadsheets: 'xlsx', presentation: [] })),
+    { document: ['docx', 'md'], spreadsheets: ['xlsx', 'pdf'], presentation: [] });
+});
+
+test('Google files come in the formats chosen in Settings; a kind with none is listed, and a format Google refuses warns on its own', async () => {
+  const calls = [];
+  const popup = exportPopup({ routes: [[/^https:\/\/docs\.google\.com\//, (url) => {
+    calls.push(url);
+    const fmt = googleFormatOf(url);
+    if (url.includes(G_DOC)) return googleFile(googleBytes(fmt))(url);
+    if (url.includes(G_EDITED)) return GOOGLE_PAGE(url);
+    if (url.includes(G_COPY) && fmt === 'odp') return { ...missing(), status: 500 };
+    if (url.includes(G_COPY)) return googleFile(googleBytes(fmt))(url);
+    return missing();
+  }]] });
+  popup.sandbox.chrome.permissions = { contains: async () => true };
+  vm.runInContext("settings.googleFormats = { document: ['pdf'], spreadsheets: [], presentation: ['pptx', 'odp'] }", popup.sandbox);
+  const { written, output } = await runFolder(popup, googleChat());
+  assert.deepStrictEqual(Object.keys(written).filter((n) => n.startsWith('google/')).sort(), ['google/Copy_of_deck.pptx', 'google/Town_Hall_Notes.pdf']);
+  assert.ok(!calls.some((u) => u.includes(G_SHEET)), 'no request for a kind with no formats');
+  assert.deepStrictEqual(plain(output.errorCollector.warnings.filter((w) => w.type === 'google_file').map((w) => [w.filename, w.error || w.message])), [
+    ['Google Doc 1EditedB', 'Google Doc edited in this chat not saved: Google sent a page instead of the file (no access with the Google accounts signed in to Chrome, or the file is gone)'],
+    ['Copy of deck', 'Google Slides made in this chat: ODP not saved: HTTP 500'],
+  ]);
+  const readme = docText(written, 'README.md');
+  assert.ok(readme.includes(`- **Motions log** - Google Sheet edited in this chat, not downloaded (no formats chosen in Settings) · [open on Google](https://docs.google.com/spreadsheets/d/${G_SHEET}/edit)`), readme);
+  assert.ok(readme.includes(`- **Copy of deck** - Google Slides made in this chat, as it was at the export: [PPTX](google/Copy_of_deck.pptx) · ODP not saved (see errors.txt) · [open on Google](https://docs.google.com/presentation/d/${G_COPY}/edit)`), readme);
 });
 
 test('without the permission, Google files are links and errors.txt says how to save them', async () => {
