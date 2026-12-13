@@ -2,6 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert');
 const { chainFrom, siblingsOf, leafUnder, switchBranch, parseHash, formatHash, protectMath, placeholderMark, splitPlaceholders, addCitations, beforeCitation, toolInputText, buildSearchIndex, searchChats, parseQuery, groupHits, markTerms, chatFiles, countTerms, findPlan, groupChats, linkProjects, copyText, attachmentNames, uploadName, fileSearchSources, fileHit, resolveArtifactPath, inlineArtifact, artifactPreviewDoc, artifactTabs, relativeTime, parseArtifactHash, RECENT_LIMIT, LIST_PAGE, recentChats, projectList, filterByText, parseListHash } = require('../viewer/viewer-logic.js');
+const { csvRows } = require('../viewer/viewer-logic.js');
 const { ZOOM_STEPS, PICTURE_MAX_SIDE, clampZoom, stepZoom, wheelFactor, zoomAbout, fitZoom, pictureRange, doubleClickZoom, svgNaturalSize, svgHasScripts, svgDataUrl, svgAsPicture, pageFit, SIZE_SCRIPT } = require('../viewer/viewer-logic.js');
 
 const msgs = [
@@ -3010,4 +3011,14 @@ test("a session's card holds a current version once even when the store hasn't s
   const page = s.chat.files[s.pages[S_ART]];
   assert.deepStrictEqual(page.versions.map(v => [v.label, v.ver, v.href]), [['ver7', 'ver7', null]]);
   assert.deepStrictEqual(s.chat.messages.flatMap(m => m.blocks.filter(b => b.t === 'card').map(b => b.version)), [0, 0]);
+});
+
+test('csvRows reads a .csv or .tsv file as rows, quotes and all, and gives up on anything that is not a table', () => {
+  assert.deepStrictEqual(csvRows('m.csv', 'a,b\n"1, one","say ""hi"""\r\n"two\nlines",3\n'), [['a', 'b'], ['1, one', 'say "hi"'], ['two\nlines', '3']]);
+  assert.deepStrictEqual(csvRows('m.TSV', 'a\tb\n1\t2'), [['a', 'b'], ['1', '2']]);
+  assert.deepStrictEqual(csvRows('m.csv', 'a,b\n1'), [['a', 'b'], ['1', '']], 'short rows are padded');
+  for (const [name, text] of [['m.txt', 'a,b\n1,2'], ['m.csv', 'a,b'], ['m.csv', 'just text\nmore text'], ['m.csv', ''], ['m.csv', 'a,"b\n1,2'],
+    ['m.csv', 'x,'.repeat(300) + '\n1,2'], ['m.csv', 'a,b\n'.repeat(5001)]]) {
+    assert.strictEqual(csvRows(name, text), null, `${name} ${JSON.stringify(text).slice(0, 40)}`);
+  }
 });

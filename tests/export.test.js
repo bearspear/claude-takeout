@@ -160,6 +160,25 @@ test('fixture: compaction summary and Write render in Markdown', () => {
   assert.match(markdown, /Artifact: notes\.py/);
 });
 
+test('a pasted attachment claude.ai gave no extension gets one: from its type, .csv when it reads as CSV, else .txt', () => {
+  const att = (file_name, extracted_content, file_type = 'text/plain') => ({ file_name, file_type, extracted_content });
+  const csv = 'Meeting,Motion,Result\n2026-09-01,"Approve budget, revised",Carried\n2026-10-06,Adopt policy,Carried\n';
+  const data = { uuid: 'c', name: 'c', current_leaf_message_uuid: 'h1', chat_messages: [{ uuid: 'h1', sender: 'human', parent_message_uuid: null, content: [], attachments: [
+    att('Resolutions & Motions', csv),
+    att('Notes', 'Just some notes, with a comma.\nAnd a second line.'),
+    att('v1.2 draft', 'text'),
+    att('report.md', 'kept'),
+    att('', 'untitled', 'text/plain'),
+    att('', 'a,b\n1,2', 'text/csv'),
+    att('Outline', '# Heading', 'text/markdown'),
+    att('ragged', 'a,b\n1,2,3\n4,5'),
+    att('one line', 'a,b,c'),
+  ] }] };
+  const { attachments } = fn('extractTextAttachments')(data);
+  assert.deepStrictEqual(Object.keys(attachments), ['p01_Resolutions & Motions.csv', 'p01_Notes.txt', 'p01_v1.2 draft.txt', 'p01_report.md',
+    'p01_attachment_1.txt', 'p01_attachment_2.csv', 'p01_Outline.md', 'p01_ragged.txt', 'p01_one line.txt']);
+});
+
 test('fixture: attachment names become NFC', () => {
   const names = Object.keys(fn('extractTextAttachments')(loadFixture()).attachments);
   assert.ok(names[0].includes('Gödel'), names[0]);
@@ -3682,13 +3701,13 @@ test('card pictures are saved outside artifact folders', async () => {
   }
 });
 
-test('the Settings checkbox names web images and artifact card pictures', () => {
+test('the Settings checkbox names web images, card pictures and Google files', () => {
   for (const page of ['popup.html', 'sidepanel.html']) {
     const html = fs.readFileSync(path.join(__dirname, '..', page), 'utf8');
     const label = /<label class="row">\s*<span class="row-text"><span>([^<]*)<\/span><span class="sub">([^<]*)<\/span><\/span>\s*<input type="checkbox" id="webImages">/.exec(html);
     assert.ok(label, page);
-    assert.strictEqual(label[1], 'Web images and card pictures');
-    assert.strictEqual(label[2], 'Chrome asks once, during a ZIP export. If you say no, cards show tiles.');
+    assert.strictEqual(label[1], 'Web images, card pictures and Google files');
+    assert.strictEqual(label[2], 'Chrome asks once, during a ZIP export. If you say no, cards show tiles and Google files stay links.');
   }
 });
 
@@ -6515,6 +6534,30 @@ test('sortOpaque rule b: a delivery from outputs/ counts for a /home/claude draf
   assert.strictEqual(sortWith(draft(), [{ path: '/mnt/other/draft.html', filename: 'draft_2.html', msgIndex: 5 }], []).warnings.length, 1);
 });
 
+test('sortOpaque rule b: a /home/claude draft is a note when the command that last changed it names a file delivered afterwards', () => {
+  // Claude edits brief.html in a build folder and prints it to a PDF one folder up, then delivers the PDF.
+  const draft = () => opaqueEntry('/home/claude/build/brief.html', 3);
+  const pdf = [{ path: '/home/claude/Board Briefing.pdf', filename: 'Board Briefing.pdf', msgIndex: 5 }];
+  const render = 'cd /home/claude && python3 fix.py build/brief.html && chromium --print-to-pdf="Board Briefing.pdf" build/brief.html';
+  const c = sortWith(draft(), pdf, [cmdAt(3, render)]);
+  assert.deepStrictEqual([c.warnings.length, c.notes.map((n) => n.type)], [0, ['draft_superseded']]);
+  assert.match(c.notes[0].message, /in the export: Board Briefing\.pdf\./);
+  // Still a warning: the command fails, comes before the last change or after the delivery, names only one of
+  // them or a longer name, or the draft is outside /home/claude.
+  for (const [entry, commands] of [
+    [draft(), [cmdAt(3, render, { failed: true })]],
+    [draft(), [cmdAt(2, render)]],
+    [draft(), [cmdAt(6, render)]],
+    [draft(), [cmdAt(3, 'cd /home/claude && python3 fix.py build/brief.html')]],
+    [draft(), [cmdAt(3, 'cd /home/claude && chromium --print-to-pdf="Board Briefing.pdf" other.html')]],
+    [draft(), [cmdAt(3, 'chromium --print-to-pdf="Old Board Briefing.pdf" build/brief.html')]],
+    [opaqueEntry('/tmp/build/brief.html', 3), [cmdAt(3, render.replace(/\/home\/claude/g, '/tmp'))]],
+  ]) {
+    const got = sortWith(entry, entry.path.startsWith('/tmp') ? [{ ...pdf[0], path: '/tmp/Board Briefing.pdf' }] : pdf, commands);
+    assert.deepStrictEqual([got.notes.length, got.warnings.length], [0, 1], JSON.stringify(commands));
+  }
+});
+
 test('populateConversationFolder: a draft copied into outputs/ and presented from there is a note; an unrelated delivery is not', async () => {
   const show = (id, p, uuid) => [use(id, 'present_files', { filepaths: [p] }), { type: 'tool_result', tool_use_id: id, name: 'present_files', content: [{ type: 'local_resource', file_path: p, uuid }] }];
   const make = (copy) => turns(
@@ -6805,4 +6848,168 @@ test('a view-only artifact whose files load is saved as usual', async () => {
   assert.strictEqual(fetcher.count('publishedPageFile'), 2);
   assert.strictEqual(out.warnings, 0);
   assert.deepStrictEqual(out.whole, [true]);
+});
+
+// ---- Google Docs, Sheets and Slides a chat made or edited (claude.ai's Google connectors) ----
+
+const G_DOC = '1DocAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+const G_EDITED = '1EditedBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
+const G_SHEET = '1SheetCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC';
+const G_COPY = '1CopyDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD';
+const G_READ = '1ReadEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE';
+const G_FAILED = '1FailFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF';
+const gResult = (id, body, isError = false) => ({ type: 'tool_result', tool_use_id: id, is_error: isError, content: [{ type: 'text', text: typeof body === 'string' ? body : JSON.stringify(body) }] });
+const meta = (id, title, mimeType) => ({ id, title, mimeType, viewUrl: `https://docs.google.com/x/${id}`, capabilities: {} });
+const googleChat = () => Object.assign(turns(
+  [use('c1', 'mcp__Google_Drive__create_file', { title: 'Town Hall Notes', base64Content: 'x', contentMimeType: 'text/html' }),
+    gResult('c1', meta(G_DOC, 'Town Hall Notes', 'application/vnd.google-apps.document')),
+    use('c2', 'mcp__Google_Drive__create_file', { title: 'Brief.docx', base64Content: 'x', contentMimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', disableConversionToGoogleType: true }),
+    gResult('c2', meta('1PlainGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG', 'Brief.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')),
+    use('c3', 'mcp__Google_Drive__create_file', { title: 'Nope', base64Content: 'x', contentMimeType: 'text/html' }),
+    gResult('c3', 'Nothing was uploaded: the file was empty.')],
+  [use('u1', 'mcp__Google_Docs__update_doc', { documentId: G_DOC, requests: [] }), gResult('u1', { replies: [] }),
+    use('u2', 'mcp__Google_Docs__update_doc', { documentId: G_EDITED, requests: [] }), gResult('u2', { replies: [] }),
+    use('u3', 'mcp__Google_Docs__update_doc', { documentId: G_FAILED, requests: [] }), gResult('u3', 'The required revision ID does not match', true),
+    use('r1', 'mcp__Google_Docs__read_doc', { documentId: G_READ }), gResult('r1', { title: 'Read only' }),
+    use('m1', 'mcp__Google_Drive__get_file_metadata', { fileId: G_SHEET }), gResult('m1', meta(G_SHEET, 'Motions log', 'application/vnd.google-apps.spreadsheet')),
+    use('s1', 'mcp__Google_Sheets__append_values', { spreadsheetId: G_SHEET, range: 'A1', values: [['x']] }), gResult('s1', { content: 'ok' }),
+    use('k1', 'mcp__Google_Drive__copy_file', { fileId: G_READ, title: 'Copy of deck' }),
+    gResult('k1', meta(G_COPY, 'Copy of deck', 'application/vnd.google-apps.presentation'))],
+), { uuid: 'g-chat', name: 'Google chat' });
+
+test('googleFilesOf lists the Google Docs, Sheets and Slides a chat made or edited, not ones it only read or failed to change', () => {
+  const core = require('../export-core.js');
+  assert.deepStrictEqual(plain(core.googleFilesOf(googleChat())), [
+    { kind: 'document', id: G_DOC, title: 'Town Hall Notes', made: true, edited: true, calls: ['c1', 'u1'] },
+    { kind: 'document', id: G_EDITED, title: '', made: false, edited: true, calls: ['u2'] },
+    { kind: 'spreadsheets', id: G_SHEET, title: 'Motions log', made: false, edited: true, calls: ['s1'] },
+    { kind: 'presentation', id: G_COPY, title: 'Copy of deck', made: true, edited: false, calls: ['k1'] },
+  ]);
+  assert.deepStrictEqual(plain(core.googleFilesOf(oneMessage([use('x', 'mcp__Google_Docs__update_doc', { documentId: '../etc/passwd' }), gResult('x', {})]))), [], 'an id that is not a Google id');
+  assert.deepStrictEqual(plain(core.googleFilesOf({ chat_messages: [] })), []);
+});
+
+// A Google export answer: the file's bytes (PK… for docx/xlsx/pptx) or a page, after a redirect to googleusercontent.
+const googleFile = (bytes, { name = '', type = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', status = 200 } = {}) => (url) => ({
+  ok: status >= 200 && status < 300, status, redirected: true, url: 'https://doc-0-docstext.googleusercontent.com/export/x',
+  headers: { get: (h) => (/content-type/i.test(h) ? type : /content-disposition/i.test(h) && name ? `attachment; filename="x.docx"; filename*=UTF-8''${encodeURIComponent(name)}` : null) },
+  arrayBuffer: async () => new Uint8Array(Buffer.from(bytes)).buffer,
+});
+const GOOGLE_PAGE = googleFile('<!doctype html><title>Sign in</title> accounts.google.com', { type: 'text/html; charset=utf-8' });
+
+// A mock Google answering each export link with bytes of its format: ZIP-based ones start with PK, a PDF with %PDF.
+const googleFormatOf = (url) => (/[?&]format=(\w+)/.exec(url) || /\/export\/(\w+)/.exec(url) || [])[1];
+const googleBytes = (fmt) => (fmt === 'pdf' ? `%PDF-1.4 ${fmt}` : fmt === 'md' || fmt === 'txt' ? `# ${fmt}\n` : `PK\u0003\u0004${fmt}`);
+const missing = () => ({ ok: false, status: 404, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0) });
+
+test('an export saves each Google file a chat made or edited in google/, in the default formats, from Google with the browser sign-in', async () => {
+  const calls = [];
+  const popup = exportPopup({ routes: [[/^https:\/\/docs\.google\.com\//, (url, opts) => {
+    calls.push({ url, credentials: opts && opts.credentials, redirect: opts && opts.redirect });
+    const fmt = googleFormatOf(url);
+    if (url.includes(G_DOC)) return googleFile(googleBytes(fmt), { name: fmt === 'docx' ? 'Town Hall Notes – Dec 10.docx' : '' })(url);
+    if (url.includes(G_EDITED) && !/authuser=2/.test(url)) return GOOGLE_PAGE(url);
+    if (url.includes(G_EDITED)) return googleFile(googleBytes(fmt), { name: `Budget notes.${fmt}` })(url);
+    if (url.includes(G_SHEET)) return googleFile(googleBytes(fmt))(url);
+    return missing();
+  }]] });
+  popup.sandbox.chrome.permissions = { contains: async () => true };
+  const { written, output, chat } = await runFolder(popup, googleChat());
+  // The viewer: one file per Google file, previewed as its PDF, with every saved format and the Google link, its card
+  // after the chat's last call that made or changed it.
+  const gfiles = Object.entries(chat.files).filter(([, f]) => f.google);
+  assert.deepStrictEqual(plain(gfiles.map(([, f]) => [f.name, f.kind, f.versions.map((v) => v.href), f.google.label, f.google.formats.map((x) => `${x.format}:${x.href}`), f.google.url, f.shared])), [
+    ['Town Hall Notes – Dec 10.pdf', 'pdf', ['google/Town_Hall_Notes_Dec_10.pdf'], 'Google Doc',
+      ['docx:google/Town_Hall_Notes_Dec_10.docx', 'pdf:google/Town_Hall_Notes_Dec_10.pdf', 'md:google/Town_Hall_Notes_Dec_10.md'], `https://docs.google.com/document/d/${G_DOC}/edit`, true],
+    ['Budget notes.pdf', 'pdf', ['google/Budget_notes.pdf'], 'Google Doc',
+      ['docx:google/Budget_notes.docx', 'pdf:google/Budget_notes.pdf', 'md:google/Budget_notes.md'], `https://docs.google.com/document/d/${G_EDITED}/edit`, true],
+    ['Motions log.pdf', 'pdf', ['google/Motions_log.pdf'], 'Google Sheet',
+      ['xlsx:google/Motions_log.xlsx', 'pdf:google/Motions_log.pdf'], `https://docs.google.com/spreadsheets/d/${G_SHEET}/edit`, true],
+    ['Copy of deck', 'missing', [null], 'Google Slides', [], `https://docs.google.com/presentation/d/${G_COPY}/edit`, true],
+  ]);
+  // Viewer tool blocks in order, paired with the chat's tool calls in order.
+  const callIds = googleChat().chat_messages.flatMap((m) => m.content.filter((b) => b.type === 'tool_use').map((b) => b.id));
+  const cardAfter = (toolId) => {
+    let n = 0;
+    for (const m of chat.messages) for (const [i, b] of m.blocks.entries()) if (b.t === 'tool' && callIds[n++] === toolId) return m.blocks[i + 1];
+    return null;
+  };
+  const townHall = gfiles[0][0];
+  assert.deepStrictEqual(plain(cardAfter('u1')), { t: 'card', file: townHall, version: 0 });
+  assert.notDeepStrictEqual(plain(cardAfter('c1')), { t: 'card', file: townHall, version: 0 }, 'one card, after the last call');
+  assert.deepStrictEqual(Object.keys(written).filter((n) => n.startsWith('google/')).sort(), [
+    'google/Budget_notes.docx', 'google/Budget_notes.md', 'google/Budget_notes.pdf',
+    'google/Motions_log.pdf', 'google/Motions_log.xlsx',
+    'google/Town_Hall_Notes_Dec_10.docx', 'google/Town_Hall_Notes_Dec_10.md', 'google/Town_Hall_Notes_Dec_10.pdf']);
+  assert.strictEqual(Buffer.from(written['google/Town_Hall_Notes_Dec_10.pdf']).toString('latin1'), '%PDF-1.4 pdf');
+  // The export links Google gives, with the sign-in, following the redirect; the other accounts are tried after a
+  // page, and the account that worked is kept for the file's other formats.
+  assert.ok(calls.every((c) => c.credentials === 'include' && c.redirect === 'follow'));
+  for (const url of [`document/d/${G_DOC}/export?format=docx`, `document/d/${G_DOC}/export?format=pdf`, `document/d/${G_DOC}/export?format=md`,
+    `spreadsheets/d/${G_SHEET}/export?format=xlsx`, `spreadsheets/d/${G_SHEET}/export?format=pdf`, `presentation/d/${G_COPY}/export/pptx`]) {
+    assert.ok(calls.some((c) => c.url === `https://docs.google.com/${url}`), url);
+  }
+  assert.deepStrictEqual(calls.filter((c) => c.url.includes(G_EDITED)).map((c) => `${googleFormatOf(c.url)}:${(/authuser=(\d)/.exec(c.url) || [, 'default'])[1]}`),
+    ['docx:default', 'docx:1', 'docx:2', 'pdf:2', 'md:2']);
+  assert.deepStrictEqual(calls.filter((c) => c.url.includes(G_COPY)).length, 1, 'a file Google refuses is not asked again for its other formats');
+  const warnings = plain(output.errorCollector.warnings.filter((w) => w.type !== 'export_health').map((w) => [w.type, w.filename]));
+  assert.deepStrictEqual(warnings, [['google_file', 'Copy of deck']]);
+  const readme = docText(written, 'README.md');
+  assert.match(readme, /## Google files \(4\)/);
+  assert.ok(readme.includes(`- **Town Hall Notes – Dec 10** - Google Doc made and edited in this chat, as it was at the export: [DOCX](google/Town_Hall_Notes_Dec_10.docx) · [PDF](google/Town_Hall_Notes_Dec_10.pdf) · [MD](google/Town_Hall_Notes_Dec_10.md) · [open on Google](https://docs.google.com/document/d/${G_DOC}/edit)`), readme);
+  assert.ok(readme.includes(`- **Copy of deck** - Google Slides made in this chat, not saved (see errors.txt) · [open on Google](https://docs.google.com/presentation/d/${G_COPY}/edit)`), readme);
+  assert.match(docText(written, 'errors.txt'), /Copy of deck[\s\S]*HTTP 404[\s\S]*File > Download/);
+});
+
+test('googleFormatsOf keeps the formats Settings may choose, in a fixed order, and the defaults for a kind it lacks', () => {
+  const f = fn('googleFormatsOf');
+  assert.deepStrictEqual(plain(f(undefined)), { document: ['docx', 'pdf', 'md'], spreadsheets: ['xlsx', 'pdf'], presentation: ['pptx', 'pdf'] });
+  assert.deepStrictEqual(plain(f({ document: ['md', 'bogus', 'docx', 'md'], spreadsheets: 'xlsx', presentation: [] })),
+    { document: ['docx', 'md'], spreadsheets: ['xlsx', 'pdf'], presentation: [] });
+});
+
+test('Google files come in the formats chosen in Settings; a kind with none is listed, and a format Google refuses warns on its own', async () => {
+  const calls = [];
+  const popup = exportPopup({ routes: [[/^https:\/\/docs\.google\.com\//, (url) => {
+    calls.push(url);
+    const fmt = googleFormatOf(url);
+    if (url.includes(G_DOC)) return googleFile(googleBytes(fmt))(url);
+    if (url.includes(G_EDITED)) return GOOGLE_PAGE(url);
+    if (url.includes(G_COPY) && fmt === 'odp') return { ...missing(), status: 500 };
+    if (url.includes(G_COPY)) return googleFile(googleBytes(fmt))(url);
+    return missing();
+  }]] });
+  popup.sandbox.chrome.permissions = { contains: async () => true };
+  vm.runInContext("settings.googleFormats = { document: ['pdf'], spreadsheets: [], presentation: ['pptx', 'odp'] }", popup.sandbox);
+  const { written, output } = await runFolder(popup, googleChat());
+  assert.deepStrictEqual(Object.keys(written).filter((n) => n.startsWith('google/')).sort(), ['google/Copy_of_deck.pptx', 'google/Town_Hall_Notes.pdf']);
+  assert.ok(!calls.some((u) => u.includes(G_SHEET)), 'no request for a kind with no formats');
+  assert.deepStrictEqual(plain(output.errorCollector.warnings.filter((w) => w.type === 'google_file').map((w) => [w.filename, w.error || w.message])), [
+    ['Google Doc 1EditedB', 'Google Doc edited in this chat not saved: Google sent a page instead of the file (no access with the Google accounts signed in to Chrome, or the file is gone)'],
+    ['Copy of deck', 'Google Slides made in this chat: ODP not saved: HTTP 500'],
+  ]);
+  const readme = docText(written, 'README.md');
+  assert.ok(readme.includes(`- **Motions log** - Google Sheet edited in this chat, not downloaded (no formats chosen in Settings) · [open on Google](https://docs.google.com/spreadsheets/d/${G_SHEET}/edit)`), readme);
+  assert.ok(readme.includes(`- **Copy of deck** - Google Slides made in this chat, as it was at the export: [PPTX](google/Copy_of_deck.pptx) · ODP not saved (see errors.txt) · [open on Google](https://docs.google.com/presentation/d/${G_COPY}/edit)`), readme);
+});
+
+test('without the permission, Google files are links and errors.txt says how to save them', async () => {
+  const calls = [];
+  const popup = exportPopup({ routes: [[/google/, (url) => { calls.push(url); return GOOGLE_PAGE(url); }]] });
+  popup.sandbox.chrome.permissions = { contains: async () => false };
+  const { written, output } = await runFolder(popup, googleChat());
+  assert.deepStrictEqual(calls, []);
+  assert.ok(!Object.keys(written).some((n) => n.startsWith('google/')));
+  assert.deepStrictEqual(plain(output.errorCollector.warnings.filter((w) => w.type !== 'export_health').map((w) => w.type)), ['google_file', 'google_file', 'google_file', 'google_file']);
+  assert.match(docText(written, 'errors.txt'), /may not fetch from other sites[\s\S]*Settings > Web images, card pictures and Google files/);
+  assert.match(docText(written, 'README.md'), /Town Hall Notes\*\* - Google Doc made and edited in this chat, not saved/);
+});
+
+test('a chat with no Google files fetches nothing from Google and has no Google section', async () => {
+  const calls = [];
+  const popup = exportPopup({ routes: [[/google/, (url) => { calls.push(url); return GOOGLE_PAGE(url); }]] });
+  popup.sandbox.chrome.permissions = { contains: async () => true };
+  const { written } = await runFolder(popup, loadFixture());
+  assert.deepStrictEqual(calls, []);
+  assert.ok(!/Google files/.test(docText(written, 'README.md')));
 });

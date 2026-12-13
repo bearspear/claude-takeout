@@ -144,6 +144,12 @@ class ExportErrorCollector {
         }
         return 'An image Claude found with image search could not be saved: the site refused it (403) or it is gone (404); nothing in Claude Takeout can fetch it. The link in full_chat.md still points to it.';
 
+      case 'google_file':
+        if (String(details.note || '').startsWith('No permission')) {
+          return 'Claude Takeout may not fetch from other sites, so this Google file was not downloaded. To save Google files, turn on Settings > Web images, card pictures and Google files (Chrome asks once), then export again. Or open it on Google (link in the path) and use File > Download.';
+        }
+        return 'This Google Doc, Sheet or Slides file could not be downloaded from Google with the accounts signed in to Chrome. Sign in to the Google account that has it and export again, or open it (link in the note) and use File > Download. The chat itself is exported.';
+
       case 'published_page':
         return 'A page Claude published on claude.ai (publish_files) could not be saved, or only in part, or its file names were changed to be safe on disk. The chat itself is exported. Open the page on claude.ai (link in the note) while signed in, and export again; a page that was unpublished or deleted can no longer be saved.';
 
@@ -980,7 +986,9 @@ function sortOpaque(byFile, saved, errorCollector, shownPaths = null, { commands
       if (later.some((s) => s.filename === name)) continue;
       // b: files saved afterwards from its folder or below: this one is likely their draft. A draft in
       // /home/claude also counts a file saved from outputs/ when its name has the draft's stem, or when a
-      // bash command that didn't fail, at or after the draft's last change, names both the draft and outputs/.
+      // bash command that didn't fail, at or after the draft's last change, names both the draft and outputs/,
+      // and a file saved from anywhere when such a command, before the save, names both the draft and that
+      // file (a PDF printed from it, say).
       const folder = path.slice(0, path.lastIndexOf('/')) || '/';
       const base = path.split('/').pop();
       const namesDraft = new RegExp(`(?:^|[^\\w.-])${escape(base)}(?![\\w.-])`);
@@ -988,8 +996,18 @@ function sortOpaque(byFile, saved, errorCollector, shownPaths = null, { commands
         && atOrAfter(c.msgIndex, c.blockIndex, lastMsg, lastBlock)
         && namesDraft.test(c.text) && OUTPUTS_NAMED_RE.test(c.text));
       const fromOutputs = (s) => isUnderFolder(path, SANDBOX_HOME) && isUnderFolder(s.path, SANDBOX_OUTPUTS) && (linked || stemOf(norm(s.path)) === stemOf(path));
+      // A name with a space only counts quoted or after a slash, so "Board.pdf" isn't found in "Old Board.pdf".
+      const namesFile = (file) => (/\s/.test(file)
+        ? new RegExp(`(?:^|["'/=])${escape(file)}(?=["']|$)`)
+        : new RegExp(`(?:^|[^\\w.-])${escape(file)}(?![\\w.-])`));
+      const madeFrom = (s) => {
+        if (!isUnderFolder(path, SANDBOX_HOME)) return false;
+        const file = namesFile(norm(s.path).split('/').pop());
+        return commands.some((c) => !c.failed && atOrAfter(c.msgIndex, c.blockIndex, lastMsg, lastBlock)
+          && atOrAfter(s.msgIndex, s.blockIndex, c.msgIndex, c.blockIndex) && namesDraft.test(c.text) && file.test(c.text));
+      };
       const names = [];
-      for (const s of later) if (norm(s.path) !== path && (isUnderFolder(s.path, folder) || fromOutputs(s)) && !names.includes(s.filename)) names.push(s.filename);
+      for (const s of later) if (norm(s.path) !== path && (isUnderFolder(s.path, folder) || fromOutputs(s) || madeFrom(s)) && !names.includes(s.filename)) names.push(s.filename);
       if (names.length) {
         const more = names.length - 3;
         const list = more > 0 ? `${names.slice(0, 3).join(', ')} and ${more} more` : names.join(', ');
@@ -1036,17 +1054,16 @@ function extractTextAttachments(data) {
     }
 
     for (const att of (msg.attachments || [])) {
-      let filename = (att.file_name || '').normalize('NFC');
+      let filename = attachmentName(att);
       const content = att.extracted_content || '';
       const attId = att.id || '';
 
       // Skip if no content
       if (!content) continue;
 
-      // Generate filename if not provided
+      // Generate filename if not provided (attachmentName adds an extension when claude.ai gave none)
       if (!filename) {
-        const ext = att.file_type || 'txt';
-        filename = `attachment_${unnamedCounter}.${ext}`;
+        filename = `attachment_${unnamedCounter}.${attachmentExtension(att.file_type, content)}`;
         unnamedCounter++;
       }
 
@@ -2426,6 +2443,7 @@ async function populateConversationFolder(folder, data, onProgress = null, organ
   // Images from web searches, before the response files that show them.
   const webImages = await saveWebImages(folder, data, errorCollector, onProgress);
   const toolImages = await saveToolImages(folder, data, errorCollector);
+  const googleFiles = await saveGoogleFiles(folder, data, errorCollector, onProgress);
 
   // Generate response files
   const responseFiles = [];
@@ -3191,6 +3209,7 @@ async function populateConversationFolder(folder, data, onProgress = null, organ
     readmeLines.push(`- [${filename}](artefacts/${encodeURIComponent(filename)})`);
   }
   readmeLines.push(...publishedReadmeLines(published));
+  readmeLines.push(...googleReadmeLines(googleFiles));
 
   // Add text attachments section
   if (Object.keys(textAttachments).length > 0) {
@@ -3303,6 +3322,8 @@ async function populateConversationFolder(folder, data, onProgress = null, organ
       webImages,
       toolImages,
       deliveries: buildViewerDeliveries(savedDeliveries),
+      googleFiles: googleFiles.map((e) => ({ id: e.id, calls: e.calls, name: e.name, label: GOOGLE_FORMATS[e.kind].label, how: googleFileHow(e),
+        link: e.link, saved: e.saved, failed: e.failed, none: e.none })),
       heredocs: heredocFiles,
       docKey: claudeDocKey,
       widgetFile,
@@ -3572,6 +3593,142 @@ async function saveWebImages(folder, data, errorCollector, onProgress = null) {
   };
   await Promise.all(Array.from({ length: Math.min(4, images.length) }, worker));
   return saved;
+}
+
+// ============================================================================
+// Google files: Docs, Sheets and Slides a chat made or edited (googleFilesOf in export-core.js)
+// ============================================================================
+// Downloaded from Google's own export link with the browser's Google sign-in, which Chrome sends because the
+// extension may fetch from other sites (the optional https permission, as for web images). The export link
+// redirects to a one-time address on googleusercontent.com, so redirects are followed. A file is the file as it
+// is now, not as it was in the chat. When Google sends a page instead (the default account has no access), the
+// next signed-in accounts are tried (authuser=1..3). Saved in google/; a failure is a google_file warning.
+// The formats each kind can be saved in (Settings > Google files), in the order they are saved and listed.
+const GOOGLE_FORMATS = {
+  document: { label: 'Google Doc', options: ['docx', 'pdf', 'md', 'odt', 'txt'], defaults: ['docx', 'pdf', 'md'], path: (id, f) => `document/d/${id}/export?format=${f}` },
+  spreadsheets: { label: 'Google Sheet', options: ['xlsx', 'pdf', 'ods'], defaults: ['xlsx', 'pdf'], path: (id, f) => `spreadsheets/d/${id}/export?format=${f}` },
+  presentation: { label: 'Google Slides', options: ['pptx', 'pdf', 'odp', 'txt'], defaults: ['pptx', 'pdf'], path: (id, f) => `presentation/d/${id}/export/${f}` },
+};
+const GOOGLE_ZIP_FORMATS = new Set(['docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp']);
+const GOOGLE_FILE_MAX_BYTES = 100 * 1024 * 1024;
+const GOOGLE_FILE_TIMEOUT = 60000;
+const GOOGLE_ACCOUNTS = [null, 1, 2, 3];
+const googleFileLink = (f) => `https://docs.google.com/${f.kind}/d/${f.id}/edit`;
+const googleFileHow = (f) => (f.made && f.edited ? 'made and edited' : f.made ? 'made' : 'edited');
+
+// settings.googleFormats as the export uses it: each kind's chosen formats among its options, in their order; a kind
+// the setting doesn't give as a list gets its defaults. An empty list means none.
+function googleFormatsOf(setting) {
+  const out = {};
+  for (const [kind, k] of Object.entries(GOOGLE_FORMATS)) {
+    const chosen = setting && typeof setting === 'object' ? setting[kind] : undefined;
+    out[kind] = Array.isArray(chosen) ? k.options.filter((o) => chosen.includes(o)) : k.defaults.slice();
+  }
+  return out;
+}
+
+// The file name Google gives a download (Content-Disposition), without its extension; '' if none.
+function googleDownloadName(header) {
+  const h = String(header || '');
+  let name = '';
+  const star = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(h);
+  if (star) { try { name = decodeURIComponent(star[1].trim()); } catch (e) { name = ''; } }
+  if (!name) { const plain = /filename\s*=\s*"([^"]*)"/i.exec(h) || /filename\s*=\s*([^;]+)/i.exec(h); name = plain ? plain[1].trim() : ''; }
+  return name.replace(/\.[A-Za-z0-9]{2,5}$/, '');
+}
+
+// One format of a Google file, from its export link with the browser's sign-in. Throws an error with final set when
+// trying another account can't help.
+async function fetchGoogleExport(f, format, account) {
+  const base = `https://docs.google.com/${GOOGLE_FORMATS[f.kind].path(f.id, format)}`;
+  const url = account === null ? base : `${base}${base.includes('?') ? '&' : '?'}authuser=${account}`;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), GOOGLE_FILE_TIMEOUT) : null;
+  try {
+    const res = await fetch(url, { credentials: 'include', redirect: 'follow', cache: 'no-store', signal: controller ? controller.signal : undefined });
+    if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { final: true });
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.length > GOOGLE_FILE_MAX_BYTES) throw Object.assign(new Error(`larger than ${GOOGLE_FILE_MAX_BYTES / 1024 / 1024} MB`), { final: true });
+    // A page (sign-in, no access, an error) instead of the file: ZIP-based formats start with PK, a PDF with %PDF,
+    // and text is anything but an HTML page.
+    const head = String.fromCharCode(...bytes.slice(0, 512));
+    const ok = GOOGLE_ZIP_FORMATS.has(format) ? bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b
+      : format === 'pdf' ? head.startsWith('%PDF') : !/^\s*<(!doctype|html)/i.test(head);
+    if (!ok) throw new Error('Google sent a page instead of the file (no access with the Google accounts signed in to Chrome, or the file is gone)');
+    const get = (h) => (res.headers && res.headers.get ? res.headers.get(h) : null);
+    return { bytes, name: googleDownloadName(get('content-disposition')) };
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw Object.assign(new Error('Google took too long'), { final: true });
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+// Returns [{ kind, id, title, made, edited, calls, link, name, saved: [{ format, path, text }], failed: [formats], none }]: none when
+// Settings chose no format for its kind. The first format finds the account that has the file; the others use it.
+async function saveGoogleFiles(folder, data, errorCollector, onProgress = null, formats = googleFormatsOf(settings.googleFormats)) {
+  const files = googleFilesOf(data);
+  if (!files.length) return [];
+  const allowed = await webImagesAllowed();
+  const taken = new Set();
+  const out = [];
+  for (const [i, f] of files.entries()) {
+    const kind = GOOGLE_FORMATS[f.kind];
+    const link = googleFileLink(f);
+    const shown = f.title || `${kind.label} ${f.id.slice(0, 8)}`;
+    const entry = { ...f, link, name: shown, saved: [], failed: [], none: false };
+    out.push(entry);
+    const wanted = formats[f.kind] || [];
+    if (!wanted.length) { entry.none = true; continue; }
+    if (!allowed) {
+      errorCollector.addWarning('google_file', shown, `${kind.label} ${googleFileHow(f)} in this chat not saved: Claude Takeout may not fetch from other sites.`, { path: link, note: 'No permission to fetch from other sites' });
+      continue;
+    }
+    if (onProgress) onProgress(15, 100, `Saving Google files: ${i + 1} of ${files.length}`);
+    let got = null, error = null, account = null;
+    for (const a of GOOGLE_ACCOUNTS) {
+      try { got = await fetchGoogleExport(f, wanted[0], a); account = a; break; } catch (e) { error = e; if (e && e.final) break; }
+    }
+    if (!got) {
+      errorCollector.addWarning('google_file', shown, `${kind.label} ${googleFileHow(f)} in this chat not saved: ${error ? error.message : 'unknown error'}`, { path: link, note: `Open it on Google: ${link}` });
+      continue;
+    }
+    if (got.name) entry.name = got.name;
+    let base = safeFileTitle(got.name) || safeFileTitle(f.title) || `Google_${f.id.slice(0, 8)}`;
+    for (let n = 2; taken.has(base.toLowerCase()); n++) base = `${safeFileTitle(got.name) || safeFileTitle(f.title) || `Google_${f.id.slice(0, 8)}`}_${n}`;
+    taken.add(base.toLowerCase());
+    // Text formats keep their text for the viewer.
+    const textOf = (format, bytes) => {
+      if (format !== 'md' && format !== 'txt') return null;
+      try { return typeof TextDecoder === 'function' ? new TextDecoder().decode(bytes) : null; } catch (e) { return null; }
+    };
+    const keep = (format, bytes) => { folder.file(`google/${base}.${format}`, bytes); entry.saved.push({ format, path: `google/${base}.${format}`, text: textOf(format, bytes) }); };
+    keep(wanted[0], got.bytes);
+    for (const format of wanted.slice(1)) {
+      try { keep(format, (await fetchGoogleExport(f, format, account)).bytes); } catch (e) {
+        entry.failed.push(format);
+        errorCollector.addWarning('google_file', shown, `${kind.label} ${googleFileHow(f)} in this chat: ${format.toUpperCase()} not saved: ${e ? e.message : 'unknown error'}`, { path: link, note: `Open it on Google: ${link}` });
+      }
+    }
+  }
+  return out;
+}
+
+function googleReadmeLines(entries) {
+  if (!entries || !entries.length) return [];
+  const lines = ['', '---', '', `## Google files (${entries.length})`, ''];
+  for (const e of entries) {
+    const label = GOOGLE_FORMATS[e.kind].label;
+    const open = `[open on Google](${mdUrl(e.link)})`;
+    const what = `**${escapeMarkdown(e.name)}** - ${label} ${googleFileHow(e)} in this chat`;
+    if (e.none) lines.push(`- ${what}, not downloaded (no formats chosen in Settings) · ${open}`);
+    else if (e.saved.length) {
+      const parts = [...e.saved.map((x) => `[${x.format.toUpperCase()}](${encodePath(x.path)})`), ...e.failed.map((x) => `${x.toUpperCase()} not saved (see errors.txt)`)];
+      lines.push(`- ${what}, as it was at the export: ${parts.join(' · ')} · ${open}`);
+    } else lines.push(`- ${what}, not saved (see errors.txt) · ${open}`);
+  }
+  return lines;
 }
 
 // claude.ai's display tools: product cards (carousel, featured), a comparison table, and multiple-choice
@@ -7053,6 +7210,7 @@ const WARNING_NOUNS = {
   chat: ['chat could not be exported', 'chats could not be exported'],
   viewer: ['viewer could not be built', 'viewer problems'],
   web_image: ['web image not saved', 'web images not saved'],
+  google_file: ['Google file not saved', 'Google files not saved'],
   tool_image: ['image Claude looked at not saved', 'images Claude looked at not saved'],
   presented_file: ['file Claude made could not be downloaded', 'files Claude made could not be downloaded'],
   delivered_file: ['file Claude made could not be downloaded', 'files Claude made could not be downloaded'],
@@ -7349,7 +7507,7 @@ onExport('exportJson', () => exportSingle('JSON', (data) => ({
 onExport('exportZip', async () => {
   if (!conversationData) return;
   // Chrome asks for the web-image permission only during a click, so before anything is awaited.
-  const webAsk = webImagesOf(conversationData).length ? requestWebImages() : null;
+  const webAsk = webImagesOf(conversationData).length || googleFilesOf(conversationData).length ? requestWebImages() : null;
   if (webAsk) await webAsk;
 
   showProgress(0, 100, 'Initializing...');
@@ -7820,6 +7978,7 @@ document.getElementById('chatRetry').addEventListener('click', () => scheduleRef
 
 const defaultSettings = {
   filenameStyle: 'title',
+  googleFormats: googleFormatsOf(null),  // Settings > Google files: the formats each kind of Google file is saved in
   includeThinking: true,
   megaZipScope: 'all',  // 'all' | 'changes': what Export selected exports (main screen)
   megaFormat: 'folder',  // 'folder' | 'zip': where Export selected goes (main screen)
@@ -7910,6 +8069,13 @@ function applySettings() {
   document.getElementById('filenameStyle').value = settings.filenameStyle;
   document.getElementById('includeThinking').checked = settings.includeThinking;
   document.getElementById('showShortcuts').checked = settings.showShortcuts;
+  const formats = googleFormatsOf(settings.googleFormats);
+  for (const [kind, k] of Object.entries(GOOGLE_FORMATS)) {
+    for (const format of k.options) {
+      const box = document.getElementById(`gf-${kind}-${format}`);
+      if (box) box.checked = formats[kind].includes(format);
+    }
+  }
 
   // Side panel checkbox (may not exist in all views)
   const sidePanelCheckbox = document.getElementById('useSidePanel');
@@ -7966,6 +8132,19 @@ document.getElementById('filenameStyle').addEventListener('change', (e) => {
   settings.filenameStyle = e.target.value;
   saveSettings();
 });
+
+// Settings > Google files: the formats each kind is saved in.
+for (const [kind, k] of Object.entries(GOOGLE_FORMATS)) {
+  for (const format of k.options) {
+    const box = document.getElementById(`gf-${kind}-${format}`);
+    if (!box) continue;
+    box.addEventListener('change', () => {
+      const chosen = k.options.filter((o) => { const b = document.getElementById(`gf-${kind}-${o}`); return b && b.checked; });
+      settings.googleFormats = { ...googleFormatsOf(settings.googleFormats), [kind]: chosen };
+      saveSettings();
+    });
+  }
+}
 
 document.getElementById('includeThinking').addEventListener('change', (e) => {
   settings.includeThinking = e.target.checked;

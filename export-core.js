@@ -1062,6 +1062,88 @@ function claudeDocsAction(name) {
   return m ? m[1] : null;
 }
 
+// Whether pasted text reads as CSV: two or more records (lines, a quoted field may span lines) with the
+// same number of fields, at least two, among the first 20.
+function looksLikeCsv(text) {
+  const records = [];
+  let fields = 1, quoted = false, any = false;
+  for (let i = 0; i < text.length && records.length < 20; i++) {
+    const c = text[i];
+    if (quoted) { if (c === '"') { if (text[i + 1] === '"') i++; else quoted = false; } continue; }
+    if (c === '"') { quoted = true; any = true; } else if (c === ',') { fields++; any = true; } else if (c === '\n') {
+      if (any) records.push(fields);
+      fields = 1; any = false;
+    } else if (c !== '\r' && !/\s/.test(c)) any = true;
+  }
+  if (any && records.length < 20 && !quoted) records.push(fields);
+  return records.length >= 2 && records[0] >= 2 && records.every((n) => n === records[0]);
+}
+
+// The extension for pasted text whose name has none (attachmentName): from its type, else .csv when it reads as CSV, else .txt.
+const ATTACHMENT_TYPE_EXT = { 'text/markdown': 'md', 'text/csv': 'csv', 'text/tab-separated-values': 'tsv', 'text/html': 'html', 'application/json': 'json', 'text/xml': 'xml', 'application/xml': 'xml' };
+function attachmentExtension(fileType, content) {
+  const type = String(fileType || '').toLowerCase().split(';')[0].trim();
+  if (Object.prototype.hasOwnProperty.call(ATTACHMENT_TYPE_EXT, type)) return ATTACHMENT_TYPE_EXT[type];
+  return looksLikeCsv(String(content || '')) ? 'csv' : 'txt';
+}
+
+// A pasted attachment's name with an extension: claude.ai's file_name as given when it has one, else with
+// attachmentExtension's. '' when it has no name (the export numbers those, the viewer calls them pasted text).
+function attachmentName(att) {
+  const name = String((att && att.file_name) || '').normalize('NFC');
+  if (!name || /\.[A-Za-z0-9]{1,8}$/.test(name)) return name;
+  return `${name}.${attachmentExtension(att.file_type, att.extracted_content)}`;
+}
+
+// ---- Google files: Docs, Sheets and Slides a chat made or edited through claude.ai's Google connectors ----
+// Made: a Google Drive create_file or copy_file whose reply is a Google Docs, Sheets or Slides file (a file uploaded
+// as it is, such as a .docx or .pdf, is not one). Edited: a Docs, Sheets or Slides call that changes the file and
+// didn't fail. Reads and searches don't count. Titles come from any Drive reply about the file ('' if none).
+// [{ kind: 'document' | 'spreadsheets' | 'presentation', id, title, made, edited, calls }], in the order they became
+// so; calls: the tool_use ids that made or changed it, in chain order.
+const GOOGLE_KIND_BY_MIME = {
+  'application/vnd.google-apps.document': 'document',
+  'application/vnd.google-apps.spreadsheet': 'spreadsheets',
+  'application/vnd.google-apps.presentation': 'presentation',
+};
+const GOOGLE_EDITORS = { Docs: ['document', 'documentId'], Sheets: ['spreadsheets', 'spreadsheetId'], Slides: ['presentation', 'presentationId'] };
+const GOOGLE_ID_RE = /^[A-Za-z0-9_-]{20,128}$/;
+const GOOGLE_TOOL_RE = /(?:^|__|:)Google_(Drive|Docs|Sheets|Slides)__(\w+)$/;
+const GOOGLE_EDIT_ACTION_RE = /^(update|batch_update|append|insert|write|clear|delete|add|create|replace|duplicate|set|merge|move|format|sort)/;
+function googleFilesOf(data) {
+  const chain = getMessageChain(data);
+  const results = new Map();
+  for (const m of chain) for (const b of m.content || []) if (b && b.type === 'tool_result' && b.tool_use_id) results.set(b.tool_use_id, b);
+  const files = new Map();
+  const titles = new Map();
+  const add = (kind, id, how, call) => {
+    if (!GOOGLE_ID_RE.test(id)) return;
+    const f = files.get(id) || { kind, id, made: false, edited: false, calls: [] };
+    f[how] = true;
+    if (call != null && !f.calls.includes(call)) f.calls.push(call);
+    files.set(id, f);
+  };
+  for (const m of chain) {
+    for (const b of m.content || []) {
+      if (!b || b.type !== 'tool_use') continue;
+      const tool = GOOGLE_TOOL_RE.exec(String(b.name || ''));
+      if (!tool) continue;
+      const [, app, action] = tool;
+      const input = b.input && typeof b.input === 'object' ? b.input : {};
+      const result = results.get(b.id);
+      const reply = leadingJson(resultText(result));
+      if (reply && typeof reply === 'object' && typeof reply.id === 'string' && typeof reply.title === 'string') titles.set(reply.id, reply.title);
+      if (result && result.is_error) continue;
+      if (app === 'Drive') {
+        if ((action === 'create_file' || action === 'copy_file') && reply && typeof reply.id === 'string' && GOOGLE_KIND_BY_MIME[reply.mimeType]) add(GOOGLE_KIND_BY_MIME[reply.mimeType], reply.id, 'made', b.id);
+      } else if (GOOGLE_EDIT_ACTION_RE.test(action) && typeof input[GOOGLE_EDITORS[app][1]] === 'string') {
+        add(GOOGLE_EDITORS[app][0], input[GOOGLE_EDITORS[app][1]], 'edited', b.id);
+      }
+    }
+  }
+  return Array.from(files.values(), (f) => ({ kind: f.kind, id: f.id, title: titles.get(f.id) || '', made: f.made, edited: f.edited, calls: f.calls }));
+}
+
 // The JSON value at the start of text, which may go on with plain words after it. null if none.
 function leadingJson(text) {
   const t = String(text || '').trimStart();
@@ -3399,7 +3481,7 @@ if (typeof module !== 'undefined' && module.exports) {
     escapeHtmlText, formatTimestamp, mdLinkText, startedWithArtifact, openedArtifactLine, encodePath, artifactCount, storeVersionList, storeNoIdKey, storeVersionSame, artifactRowVersions, storeRecordRow,
     sortArtifactRows, artifactRowNotes, artifactSource, artifactUrl, artifactLocal, artifactVersionLinks, ARTIFACT_THUMB_PERMISSION_STATUS, artifactsChangedLine,
     artifactThumbsLine, ARTIFACTS_UNLISTED_HEADING, ARTIFACTS_NO_LIST, splitListedRows, artifactsIndexMd, artifactsIndexHtml,
-    fixMojibake, isTextFile, zipSafeName, viewerUploadKey, claudeDocsAction, isPublishTool, isArtifactTool, isArtifactPublish, artifactPublishReply, publishedReply, base58ToUuid, uuidToBase58, artifactsFromList, publishedPagesOf, artifactLinksOf, publishedSegment, versionAsOf, claudeDocKey, renderClaudeDoc, getMessageChain, failedToolUseIds, bashFailed, isBashTool, heredocPath, heredocBody, heredocMatches, HEREDOC_RE, heredocFiles, normalizeSandboxPath, commandCwds, resolveSandboxPath, resolveTouch, normalizedKeys, stripHeredocTabs, READ_FILE_TOOLS, isUnderFolder, literalCommands, sedSubstitution, applySedSubstitutions, literalSteps, pyStringLiteral, pythonSwapScript, applyPythonReplace, literalSwapCommand, commandTouches, looseCommands, writeFreeTouches, safeFileTitle, claudeDocCreated, docCompanions, docCompanionNote, docWidgetShots, docWidgetCode, docWidgetEmbeds, docDiagramPictures,
+    fixMojibake, isTextFile, zipSafeName, googleFilesOf, looksLikeCsv, attachmentExtension, attachmentName, viewerUploadKey, claudeDocsAction, isPublishTool, isArtifactTool, isArtifactPublish, artifactPublishReply, publishedReply, base58ToUuid, uuidToBase58, artifactsFromList, publishedPagesOf, artifactLinksOf, publishedSegment, versionAsOf, claudeDocKey, renderClaudeDoc, getMessageChain, failedToolUseIds, bashFailed, isBashTool, heredocPath, heredocBody, heredocMatches, HEREDOC_RE, heredocFiles, normalizeSandboxPath, commandCwds, resolveSandboxPath, resolveTouch, normalizedKeys, stripHeredocTabs, READ_FILE_TOOLS, isUnderFolder, literalCommands, sedSubstitution, applySedSubstitutions, literalSteps, pyStringLiteral, pythonSwapScript, applyPythonReplace, literalSwapCommand, commandTouches, looseCommands, writeFreeTouches, safeFileTitle, claudeDocCreated, docCompanions, docCompanionNote, docWidgetShots, docWidgetCode, docWidgetEmbeds, docDiagramPictures,
     WIDGET_CSS, isWidgetTool, widgetKey, widgetFile, webImagesOf, isImageResultTool, webImageKey, WEB_IMAGE_TYPES, webImageName, toolImagesOf, toolImageName,
     extractArtifacts, extractUploadedFiles, extractPresentedFiles, extractDeliveredFiles, extractAttachedFiles, getModelName, buildViewerDeliveries, viewerProject, chatHealth, KNOWN_BLOCK_TYPES, viewerFlags, warningsFromReport, OPENABLE_EXTENSIONS, openableName,
     publishedStart, isPublishedText, publishedNeedsRuntime, DESIGN_CANVAS_PATH, previewRank, PREVIEW_ITEM_MAX, PREVIEW_TOTAL_MAX, PREVIEW_IMAGE_TYPES, previewKind, CLAUDE_DOCS_TYPE, isClaudeDocsArtifact, isSharedArtifact, artifactForeign,

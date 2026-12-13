@@ -400,6 +400,10 @@ body.wrap-code .file-code { white-space: pre-wrap; overflow-wrap: anywhere; widt
 .page-link a { color: var(--ink); }
 .page-link a.open-artifact { padding: 2px 9px; border: 1px solid var(--line); border-radius: 7px; text-decoration: none; margin-right: 4px; }
 .page-link a.open-artifact:hover { background: var(--hover); }
+.google-link { flex-wrap: wrap; }
+.google-link a.format { padding: 1px 7px; border: 1px solid var(--line); border-radius: 6px; text-decoration: none; font-size: 12px; }
+.google-link a.format:hover { background: var(--hover); }
+#panel-body > .google-link { margin: 10px 16px 4px; }
 .step-text .prose { font-size: inherit; line-height: 1.55; font-family: var(--sans); }
 .step-text .prose > :first-child { margin-top: 0; }
 .step-text .prose > :last-child { margin-bottom: 0; }
@@ -553,6 +557,12 @@ button.chip:hover { border-color: var(--line-strong); }
 .pop-title { flex: 1; min-width: 0; font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pop-head .file-open { margin: 0; padding: 2px 8px; font-size: 12px; color: var(--mute); border-radius: 7px; border-color: var(--line); }
 .pop-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: auto; }
+.csv-table { flex: 1 0 auto; padding: 8px 16px 14px; }
+.csv-table[hidden], .file-code[hidden] { display: none; }
+.csv-table table { border-collapse: collapse; font-size: 13px; line-height: 1.45; }
+.csv-table th, .csv-table td { padding: 6px 14px 6px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; white-space: pre-wrap; min-width: 4em; max-width: 32em; overflow-wrap: anywhere; }
+.csv-table th { font-weight: 600; border-bottom-color: var(--line-strong); position: sticky; top: 0; background: var(--card); }
+.csv-table td:last-child, .csv-table th:last-child { padding-right: 0; }
 /* Too narrow for both: the panel covers the chat and leaves the sidebar */
 @media (max-width: 1100px) {
   #panel { position: fixed; top: 0; bottom: 0; right: 0; left: 272px; width: auto; z-index: 8; border-left: 1px solid var(--line); }
