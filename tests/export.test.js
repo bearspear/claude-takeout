@@ -1149,6 +1149,98 @@ test('a Claude Docs edit that is not filling a section warns', () => {
   assert.match(warned.warnings[0].details.note, /claude\.ai\/artifact/);
 });
 
+test('a Claude Docs document written with the newer with.markdown and with.text is rebuilt in both implementations', () => {
+  const t = docTools('mcp__claude_ai_Claude_Docs__', { markdownShape: true });
+  const find = { type: 'tool_use', id: 'f1', name: 'mcp__claude_ai_Claude_Docs__update', input: { ref: { object: 'node', id: 'node-1' }, engine: 'prose', container: { kind: 'project', id: 'proj' },
+    payload: { ops: [{ op: 'replace', target: { kind: 'find', text: 'alpha text' }, with: { text: 'alpha, edited' } }], sinceRev: 3 } } };
+  const data = turns(
+    [t.batch, t.batchResult, t.update('u1', 'sess.10', '## Alpha\n\nalpha text'), t.result('u1', '{"verdict":"allow"}')],
+    [t.update('u2', 'sess.11', '## Beta\n\n| a | b |\n| --- | --- |\n| 1 | 2 |'), t.result('u2', '{"verdict":"allow"}'), t.comment, t.result('c1', '{"verdict":"allow"}'),
+      find, t.result('f1', '{"verdict":"allow"}')],
+  );
+  const warned = collector();
+  const got = plain(artifacts(data, warned));
+  const final = DOC_V2.replace('alpha text', 'alpha, edited');
+  assert.deepStrictEqual(got, { 'Lorber_Notes_v1.md': DOC_V1, 'Lorber_Notes_v2.md': final, 'Lorber_Notes.md': final });
+  assert.deepStrictEqual(warned.warnings, []);
+  assert.deepStrictEqual(pythonArtifacts(data), got);
+});
+
+// claude.ai rewrites a document's body by deleting the blocks its sections' fills made (the replies list
+// them) and inserting new Markdown after one of the document's own blocks.
+const REWRITE = 'mcp__claude_ai_Claude_Docs__';
+const rewriteDoc = () => {
+  const batch = { type: 'tool_use', id: 'd1', name: REWRITE + 'batch', input: { container: { kind: 'project', create: { name: 'Minutes', doc: {
+    blocks: { asof: { type: 'date', value: '2026-12-01' }, s1: { type: 'pending', intent: 'a' }, s2: { type: 'pending', intent: 'b' } },
+    markdown: '# Minutes\n\n<?claude block asof?>\n\n<?claude block s1?>\n\n<?claude block s2?>' } } }, batch: [] } };
+  const created = { verdict: 'allow', acks: [{ verdict: 'allow', minted: 'm1' }, { verdict: 'allow', id: 'node-1', rev: 1, session: 'ss',
+    xml: "<doc><paragraph id='ss.0' heading='1'>Minutes</paragraph><paragraph id='.1'><date id='.2' value='2026-12-01'/></paragraph><pending id='.3' intent='a'/><pending id='.4' intent='b'/></doc>" }], frame: { url: DOC_URL } };
+  const res = (id, body) => ({ type: 'tool_result', tool_use_id: id, name: REWRITE + 'update', content: [{ type: 'text', text: typeof body === 'string' ? body : JSON.stringify(body) }] });
+  const update = (id, ops) => ({ type: 'tool_use', id, name: REWRITE + 'update', input: { ref: { object: 'node', id: 'node-1' }, engine: 'prose', container: { kind: 'project', id: 'proj' }, payload: { ops } } });
+  const fill = (id, pending, markdown, xml) => [update(id, [{ op: 'replace', target: { kind: 'blocks', ids: [pending] }, with: { markdown } }]),
+    res(id, { verdict: 'allow', rev: 2, session: 'ss', xml: `<doc op='0'>${xml}</doc>` })];
+  return { batch, created: { type: 'tool_result', tool_use_id: 'd1', name: REWRITE + 'batch', content: [{ type: 'text', text: JSON.stringify(created) }] }, update, res, fill };
+};
+const rewriteStart = (r) => [r.batch, r.created,
+  ...r.fill('u1', 'ss.3', '## A\n\nfirst', "<paragraph id='ss.5' heading='2'>A</paragraph><paragraph id='.6'>first</paragraph>"),
+  ...r.fill('u2', 'ss.4', '## B\n\n- x\n- y', "<paragraph id='ss.7' heading='2'>B</paragraph><list id='.8' kind='bullet'><gap blocks='2'/></list>")];
+const DOC_TAIL = '\n\n---\n\n*Live document on claude.ai: ' + DOC_URL + '*\n';
+
+test('a Claude Docs rewrite (delete the sections, insert new ones after a block of the document) is rebuilt in both implementations', () => {
+  const r = rewriteDoc();
+  const data = turns(
+    rewriteStart(r),
+    [r.update('u3', [{ ifRev: 3, op: 'delete', target: { kind: 'blocks', ids: ['ss.5', 'ss.6', 'ss.7', 'ss.8'] } },
+      { op: 'insert', side: 'after', target: { kind: 'blocks', ids: ['ss.1'] }, source: { markdown: '<?claude block p1?>\n\n<?claude block p2?>', blocks: { p1: { type: 'pending', intent: 'c' }, p2: { type: 'pending', intent: 'd' } } } }]),
+    r.res('u3', { verdict: 'allow', rev: 4, session: 'ss', xml: "<doc op='0'/><doc op='1'><pending id='ss.9' intent='c'/><pending id='.10' intent='d'/></doc>" }),
+    ...r.fill('u4', 'ss.9', '## C\n\nsecond', "<paragraph id='ss.11' heading='2'>C</paragraph><paragraph id='.12'>second</paragraph>")],
+    [r.update('u5', [{ op: 'replace', target: { kind: 'find', text: 'Minutes' }, with: { text: 'Board minutes' } },
+      { op: 'delete', target: { kind: 'blocks', ids: ['ss.11', 'ss.12'] } },
+      { op: 'insert', side: 'after', target: { kind: 'blocks', ids: ['ss.1'] }, source: { markdown: '## D\n\nthird' } }]),
+    r.res('u5', { verdict: 'allow', rev: 6, session: 'ss', xml: "<doc op='0'><paragraph id='ss.0' heading='1'>Board minutes</paragraph></doc><doc op='1'/><doc op='2'><paragraph id='.13' heading='2'>D</paragraph><paragraph id='.14'>third</paragraph></doc>" })],
+  );
+  const warned = collector();
+  const got = plain(artifacts(data, warned));
+  assert.deepStrictEqual(got, {
+    'Minutes_v1.md': '# Minutes\n\n2026-12-01\n\n## A\n\nfirst\n\n## B\n\n- x\n- y' + DOC_TAIL,
+    'Minutes_v2.md': '# Minutes\n\n2026-12-01\n\n## C\n\nsecond\n\n*(This section wasn\'t written.)*' + DOC_TAIL,
+    'Minutes_v3.md': '# Board minutes\n\n2026-12-01\n\n## D\n\nthird\n\n*(This section wasn\'t written.)*' + DOC_TAIL,
+    'Minutes.md': '# Board minutes\n\n2026-12-01\n\n## D\n\nthird\n\n*(This section wasn\'t written.)*' + DOC_TAIL,
+  });
+  assert.deepStrictEqual(warned.warnings, []);
+  assert.deepStrictEqual(pythonArtifacts(data), got);
+});
+
+test('a Claude Docs delete of one block and an insert beside a block inside a section are replayed in both implementations', () => {
+  const r = rewriteDoc();
+  const data = turns(rewriteStart(r), [
+    r.update('u3', [{ op: 'delete', target: { kind: 'blocks', ids: ['ss.6'] } },
+      { op: 'insert', side: 'after', target: { kind: 'blocks', ids: ['ss.7'] }, source: { as: 'markdown', from: { kind: 'inline', content: 'inserted' }, blocks: {} } }]),
+    r.res('u3', { verdict: 'allow', rev: 4, session: 'ss', xml: "<doc op='0'/><doc op='1'><paragraph id='ss.20'>inserted</paragraph></doc>" })]);
+  const warned = collector();
+  const got = plain(artifacts(data, warned));
+  assert.strictEqual(got['Minutes.md'], '# Minutes\n\n2026-12-01\n\n## A\n\n## B\n\ninserted\n\n- x\n- y' + DOC_TAIL);
+  assert.deepStrictEqual(warned.warnings, []);
+  assert.deepStrictEqual(pythonArtifacts(data), got);
+});
+
+test('a Claude Docs delete or insert at a block the export cannot place warns and changes nothing after it', () => {
+  const r = rewriteDoc();
+  const kept = '# Minutes\n\n2026-12-01\n\n## A\n\nfirst\n\n## B\n\n- x\n- y' + DOC_TAIL;
+  for (const ops of [
+    [{ op: 'delete', target: { kind: 'blocks', ids: ['ss.99'] } }, { op: 'insert', side: 'after', target: { kind: 'blocks', ids: ['ss.1'] }, source: { markdown: 'new' } }],
+    [{ op: 'insert', side: 'after', target: { kind: 'blocks', ids: ['ss.99'] }, source: { markdown: 'new' } }],
+    [{ op: 'delete', target: { kind: 'blocks', ids: ['ss.6', 'ss.99'] } }],
+  ]) {
+    const data = turns(rewriteStart(r), [r.update('u3', ops), r.res('u3', '{"verdict":"allow"}')]);
+    const warned = collector();
+    const got = plain(artifacts(data, warned));
+    assert.strictEqual(got['Minutes.md'], kept, JSON.stringify(ops));
+    assert.deepStrictEqual(plain(warned.warnings.map((w) => w.type)), ['claude_doc_unreplayed']);
+    assert.deepStrictEqual(pythonArtifacts(data)['Minutes.md'], kept);
+  }
+});
+
 test('an export writes a Claude Docs document as .md and a safe standalone .html', async () => {
   const t = docTools();
   // Each on its own paragraph: a line starting with raw HTML would make the whole paragraph one escaped block.
