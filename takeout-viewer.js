@@ -696,7 +696,7 @@
         id: m.uuid, parent: m.parent_message_uuid || null, sender: m.sender, at: m.created_at,
         ...(typeof m.labelled === 'string' && m.labelled ? { labelled: m.labelled } : {}),
         blocks, uploads: buildUploads(m, c),
-        attachments: (Array.isArray(m.attachments) ? m.attachments : []).filter(Boolean).map(a => ({ name: a.file_name || '', text: fix(a.extracted_content || '') }))
+        attachments: (Array.isArray(m.attachments) ? m.attachments : []).filter(Boolean).map(a => ({ name: core('attachmentName')(a), text: fix(a.extracted_content || '') }))
       };
     });
 

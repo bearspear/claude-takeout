@@ -160,6 +160,25 @@ test('fixture: compaction summary and Write render in Markdown', () => {
   assert.match(markdown, /Artifact: notes\.py/);
 });
 
+test('a pasted attachment claude.ai gave no extension gets one: from its type, .csv when it reads as CSV, else .txt', () => {
+  const att = (file_name, extracted_content, file_type = 'text/plain') => ({ file_name, file_type, extracted_content });
+  const csv = 'Meeting,Motion,Result\n2026-09-01,"Approve budget, revised",Carried\n2026-10-06,Adopt policy,Carried\n';
+  const data = { uuid: 'c', name: 'c', current_leaf_message_uuid: 'h1', chat_messages: [{ uuid: 'h1', sender: 'human', parent_message_uuid: null, content: [], attachments: [
+    att('Resolutions & Motions', csv),
+    att('Notes', 'Just some notes, with a comma.\nAnd a second line.'),
+    att('v1.2 draft', 'text'),
+    att('report.md', 'kept'),
+    att('', 'untitled', 'text/plain'),
+    att('', 'a,b\n1,2', 'text/csv'),
+    att('Outline', '# Heading', 'text/markdown'),
+    att('ragged', 'a,b\n1,2,3\n4,5'),
+    att('one line', 'a,b,c'),
+  ] }] };
+  const { attachments } = fn('extractTextAttachments')(data);
+  assert.deepStrictEqual(Object.keys(attachments), ['p01_Resolutions & Motions.csv', 'p01_Notes.txt', 'p01_v1.2 draft.txt', 'p01_report.md',
+    'p01_attachment_1.txt', 'p01_attachment_2.csv', 'p01_Outline.md', 'p01_ragged.txt', 'p01_one line.txt']);
+});
+
 test('fixture: attachment names become NFC', () => {
   const names = Object.keys(fn('extractTextAttachments')(loadFixture()).attachments);
   assert.ok(names[0].includes('Gödel'), names[0]);
@@ -6513,6 +6532,30 @@ test('sortOpaque rule b: a delivery from outputs/ counts for a /home/claude draf
   // A draft outside /home/claude, or a save from outside outputs/, gets no such pass.
   assert.strictEqual(sortWith(opaqueEntry('/tmp/work/draft.html', 3), report, [cmdAt(4, 'cp /tmp/work/draft.html /mnt/user-data/outputs/report.html')]).warnings.length, 1);
   assert.strictEqual(sortWith(draft(), [{ path: '/mnt/other/draft.html', filename: 'draft_2.html', msgIndex: 5 }], []).warnings.length, 1);
+});
+
+test('sortOpaque rule b: a /home/claude draft is a note when the command that last changed it names a file delivered afterwards', () => {
+  // Claude edits brief.html in a build folder and prints it to a PDF one folder up, then delivers the PDF.
+  const draft = () => opaqueEntry('/home/claude/build/brief.html', 3);
+  const pdf = [{ path: '/home/claude/Board Briefing.pdf', filename: 'Board Briefing.pdf', msgIndex: 5 }];
+  const render = 'cd /home/claude && python3 fix.py build/brief.html && chromium --print-to-pdf="Board Briefing.pdf" build/brief.html';
+  const c = sortWith(draft(), pdf, [cmdAt(3, render)]);
+  assert.deepStrictEqual([c.warnings.length, c.notes.map((n) => n.type)], [0, ['draft_superseded']]);
+  assert.match(c.notes[0].message, /in the export: Board Briefing\.pdf\./);
+  // Still a warning: the command fails, comes before the last change or after the delivery, names only one of
+  // them or a longer name, or the draft is outside /home/claude.
+  for (const [entry, commands] of [
+    [draft(), [cmdAt(3, render, { failed: true })]],
+    [draft(), [cmdAt(2, render)]],
+    [draft(), [cmdAt(6, render)]],
+    [draft(), [cmdAt(3, 'cd /home/claude && python3 fix.py build/brief.html')]],
+    [draft(), [cmdAt(3, 'cd /home/claude && chromium --print-to-pdf="Board Briefing.pdf" other.html')]],
+    [draft(), [cmdAt(3, 'chromium --print-to-pdf="Old Board Briefing.pdf" build/brief.html')]],
+    [opaqueEntry('/tmp/build/brief.html', 3), [cmdAt(3, render.replace(/\/home\/claude/g, '/tmp'))]],
+  ]) {
+    const got = sortWith(entry, entry.path.startsWith('/tmp') ? [{ ...pdf[0], path: '/tmp/Board Briefing.pdf' }] : pdf, commands);
+    assert.deepStrictEqual([got.notes.length, got.warnings.length], [0, 1], JSON.stringify(commands));
+  }
 });
 
 test('populateConversationFolder: a draft copied into outputs/ and presented from there is a note; an unrelated delivery is not', async () => {

@@ -980,7 +980,9 @@ function sortOpaque(byFile, saved, errorCollector, shownPaths = null, { commands
       if (later.some((s) => s.filename === name)) continue;
       // b: files saved afterwards from its folder or below: this one is likely their draft. A draft in
       // /home/claude also counts a file saved from outputs/ when its name has the draft's stem, or when a
-      // bash command that didn't fail, at or after the draft's last change, names both the draft and outputs/.
+      // bash command that didn't fail, at or after the draft's last change, names both the draft and outputs/,
+      // and a file saved from anywhere when such a command, before the save, names both the draft and that
+      // file (a PDF printed from it, say).
       const folder = path.slice(0, path.lastIndexOf('/')) || '/';
       const base = path.split('/').pop();
       const namesDraft = new RegExp(`(?:^|[^\\w.-])${escape(base)}(?![\\w.-])`);
@@ -988,8 +990,18 @@ function sortOpaque(byFile, saved, errorCollector, shownPaths = null, { commands
         && atOrAfter(c.msgIndex, c.blockIndex, lastMsg, lastBlock)
         && namesDraft.test(c.text) && OUTPUTS_NAMED_RE.test(c.text));
       const fromOutputs = (s) => isUnderFolder(path, SANDBOX_HOME) && isUnderFolder(s.path, SANDBOX_OUTPUTS) && (linked || stemOf(norm(s.path)) === stemOf(path));
+      // A name with a space only counts quoted or after a slash, so "Board.pdf" isn't found in "Old Board.pdf".
+      const namesFile = (file) => (/\s/.test(file)
+        ? new RegExp(`(?:^|["'/=])${escape(file)}(?=["']|$)`)
+        : new RegExp(`(?:^|[^\\w.-])${escape(file)}(?![\\w.-])`));
+      const madeFrom = (s) => {
+        if (!isUnderFolder(path, SANDBOX_HOME)) return false;
+        const file = namesFile(norm(s.path).split('/').pop());
+        return commands.some((c) => !c.failed && atOrAfter(c.msgIndex, c.blockIndex, lastMsg, lastBlock)
+          && atOrAfter(s.msgIndex, s.blockIndex, c.msgIndex, c.blockIndex) && namesDraft.test(c.text) && file.test(c.text));
+      };
       const names = [];
-      for (const s of later) if (norm(s.path) !== path && (isUnderFolder(s.path, folder) || fromOutputs(s)) && !names.includes(s.filename)) names.push(s.filename);
+      for (const s of later) if (norm(s.path) !== path && (isUnderFolder(s.path, folder) || fromOutputs(s) || madeFrom(s)) && !names.includes(s.filename)) names.push(s.filename);
       if (names.length) {
         const more = names.length - 3;
         const list = more > 0 ? `${names.slice(0, 3).join(', ')} and ${more} more` : names.join(', ');
@@ -1036,17 +1048,16 @@ function extractTextAttachments(data) {
     }
 
     for (const att of (msg.attachments || [])) {
-      let filename = (att.file_name || '').normalize('NFC');
+      let filename = attachmentName(att);
       const content = att.extracted_content || '';
       const attId = att.id || '';
 
       // Skip if no content
       if (!content) continue;
 
-      // Generate filename if not provided
+      // Generate filename if not provided (attachmentName adds an extension when claude.ai gave none)
       if (!filename) {
-        const ext = att.file_type || 'txt';
-        filename = `attachment_${unnamedCounter}.${ext}`;
+        filename = `attachment_${unnamedCounter}.${attachmentExtension(att.file_type, content)}`;
         unnamedCounter++;
       }
 
