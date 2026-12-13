@@ -1371,19 +1371,21 @@ function docPayload(payload) {
 const DOC_PLACEHOLDER_RE = /<\?claude block ([A-Za-z0-9_]+)\?>/g;
 
 // From a batch call that creates a document, and its result: { key, title, markdown, blocks, url, idmap,
-// unconfirmed }, idmap taking each pending section's node id to its placeholder name. Without a usable
+// base, unconfirmed }, idmap taking each pending section's node id to its placeholder name, and base the
+// document's own top-level blocks ({ ids, chunks }: each block's node id and its paragraph of the Markdown,
+// or null when the reply's blocks and the Markdown's paragraphs don't pair up). Without a usable
 // result (the chat stopped, or the reply changed shape) the document is still returned, keyed by the
 // tool call, with no section ids and unconfirmed set. null when the call doesn't create a document.
 function claudeDocCreated(input, result, toolUseId = '') {
   const create = input && input.container && input.container.create;
   const doc = create && create.doc;
   if (!doc || typeof doc !== 'object' || typeof doc.markdown !== 'string') return null;
-  const blocks = doc.blocks && typeof doc.blocks === 'object' ? doc.blocks : {};
+  const blocks = doc.blocks && typeof doc.blocks === 'object' ? { ...doc.blocks } : {};
   const title = String(create.name || ((/^#\s+(.+)$/m.exec(doc.markdown) || [])[1]) || 'Document');
   const text = resultText(result);
   const parsed = leadingJson(text) || {};
   const ack = (Array.isArray(parsed.acks) ? parsed.acks : []).find((a) => a && typeof a === 'object' && a.id && typeof a.xml === 'string');
-  if (!ack) return { key: `doc:pending:${toolUseId}`, title, markdown: doc.markdown, blocks, url: '', idmap: {}, unconfirmed: true };
+  if (!ack) return { key: `doc:pending:${toolUseId}`, title, markdown: doc.markdown, blocks, url: '', idmap: {}, base: null, unconfirmed: true };
   const session = ack.session || ((/id='([^'.]+)\./.exec(ack.xml) || [])[1]) || '';
   const pendingIds = Array.from(ack.xml.matchAll(/<pending id='([^']+)'/g), (m) => (m[1].startsWith('.') ? session + m[1] : m[1]));
   const pendingKeys = Array.from(doc.markdown.matchAll(DOC_PLACEHOLDER_RE), (m) => m[1])
@@ -1391,7 +1393,10 @@ function claudeDocCreated(input, result, toolUseId = '') {
   const idmap = {};
   pendingIds.forEach((id, i) => { if (pendingKeys[i]) idmap[id] = pendingKeys[i]; });
   const url = (parsed.frame && typeof parsed.frame === 'object' && parsed.frame.url) || ((/https:\/\/claude\.ai\/artifact\/[A-Za-z0-9_-]+/.exec(text) || [])[0]) || '';
-  return { key: `doc:${ack.id}`, title, markdown: doc.markdown, blocks, url: String(url), idmap, unconfirmed: false };
+  const tops = docTopBlocks(ack, 0).map((b) => b.id);
+  const chunks = doc.markdown.split(/\n{2,}/).map((c) => c.trim()).filter(Boolean);
+  const base = tops.length && tops.length === chunks.length ? { ids: tops, chunks } : null;
+  return { key: `doc:${ack.id}`, title, markdown: doc.markdown, blocks, url: String(url), idmap, base, unconfirmed: false };
 }
 
 // ---- Companion HTML for Claude Docs documents ----
@@ -1613,7 +1618,8 @@ function docWidgetEmbeds(data) {
   };
   const opBlocks = (payload) => {
     const ops = payload && Array.isArray(payload.ops) ? payload.ops : [];
-    return ops.map((op) => (op && op.with && typeof op.with === 'object' ? op.with.blocks : null)).filter(Boolean);
+    return ops.map((op) => (op && op.with && typeof op.with === 'object' ? op.with.blocks
+      : op && op.source && typeof op.source === 'object' ? op.source.blocks : null)).filter(Boolean);
   };
   for (const call of docCalls(data)) {
     if (call.failed) continue;
@@ -1772,43 +1778,212 @@ function docFindAll(d, text) {
 // The pending block ids a Docs write's reply gives, in order, in full (a reply prints later ids short:
 // '.25' is '<session>.25'). ack: { session, xml }; op: the operation's index, when the reply has one
 // <doc op='N'> part per operation.
-function docPendingIds(ack, op) {
-  if (!ack || typeof ack !== 'object' || typeof ack.xml !== 'string') return [];
+function docReplyPart(ack, op) {
+  if (!ack || typeof ack !== 'object' || typeof ack.xml !== 'string') return null;
   const parts = ack.xml.split(/(?=<doc op=')/);
   const mine = parts.find((p) => p.startsWith(`<doc op='${op}'`)) || (parts.length <= 2 ? ack.xml : '');
   const session = typeof ack.session === 'string' ? ack.session : ((/id='([^'.]+)\./.exec(ack.xml) || [])[1]) || '';
-  return Array.from(mine.matchAll(/<pending id='([^']+)'/g), (m) => (m[1].startsWith('.') ? session + m[1] : m[1]));
+  return { mine, full: (id) => (id.startsWith('.') ? session + id : id) };
+}
+function docPendingIds(ack, op) {
+  const part = docReplyPart(ack, op);
+  return part ? Array.from(part.mine.matchAll(/<pending id='([^']+)'/g), (m) => part.full(m[1])) : [];
 }
 
-// Applies a Docs update's operations to a rebuilt document: a pending section filled with Markdown, or
-// a find-and-replace of text (the nth match, the first by default). Anything else is left alone.
+// The top-level blocks a Docs reply shows for one operation, in order: [{ id, pending }], ids in full.
+// A section's own blocks are the ones its fill made; a later edit names them to delete them.
+function docTopBlocks(ack, op) {
+  const part = docReplyPart(ack, op);
+  if (!part) return [];
+  const out = [];
+  let depth = 0;
+  for (const m of part.mine.matchAll(/<(\/?)([A-Za-z][\w-]*)([^>]*?)(\/?)>/g)) {
+    const [, close, tag, attrs, self] = m;
+    if (close) { depth = Math.max(0, depth - 1); continue; }
+    if (tag === 'doc') { depth = self ? 0 : 1; continue; }
+    const id = (/\bid='([^']+)'/.exec(attrs) || [])[1];
+    if (depth === 1 && id) out.push({ id: part.full(id), pending: tag === 'pending' });
+    if (!self) depth++;
+  }
+  return out;
+}
+
+// Where a paragraph stands in a text: the start of its only occurrence as a whole paragraph (text or a line
+// break on either side), or -1.
+function docFindChunk(source, chunk) {
+  let found = -1;
+  for (let i = source.indexOf(chunk); i !== -1; i = source.indexOf(chunk, i + 1)) {
+    const end = i + chunk.length;
+    if ((i === 0 || source[i - 1] === '\n') && (end === source.length || source[end] === '\n')) {
+      if (found !== -1) return -1;
+      found = i;
+    }
+  }
+  return found;
+}
+
+// Takes a paragraph out of a text, with the blank lines before it (after it, at the start).
+function docDropAt(source, i, length) {
+  let start = i, end = i + length;
+  while (start > 0 && source[start - 1] === '\n') start--;
+  if (start === 0) while (end < source.length && source[end] === '\n') end++;
+  return source.slice(0, start) + source.slice(end);
+}
+
+// Takes a section's placeholder out of the text around it, with the blank lines before it (after it, at the start).
+function docDropPlaceholder(source, key) {
+  const token = `<?claude block ${key}?>`;
+  const i = source.indexOf(token);
+  if (i === -1) return source;
+  let start = i, end = i + token.length;
+  while (start > 0 && source[start - 1] === '\n') start--;
+  if (start === 0) while (end < source.length && source[end] === '\n') end++;
+  return source.slice(0, start) + source.slice(end);
+}
+
+// Removes a section from a rebuilt document, and a section left empty by that.
+function docRemoveSection(d, name) {
+  const slash = name.lastIndexOf('/');
+  const parent = slash === -1 ? null : name.slice(0, slash);
+  const key = name.slice(slash + 1);
+  if (parent === null) d.markdown = docDropPlaceholder(d.markdown, key);
+  else if (typeof d.contents[parent] === 'string') d.contents[parent] = docDropPlaceholder(d.contents[parent], key);
+  for (const k of Object.keys(d.contents)) if (k === name || k.startsWith(name + '/')) { delete d.contents[k]; delete d.sectionBlocks[k]; }
+  for (const k of Object.keys(d.own)) if (k === name || k.startsWith(name + '/')) { for (const id of d.own[k]) delete d.owner[id]; delete d.own[k]; }
+  for (const [id, p] of Object.entries(d.place)) if (p.section !== null && (p.section === name || p.section.startsWith(name + '/'))) delete d.place[id];
+  if (parent !== null && typeof d.contents[parent] === 'string' && !d.contents[parent].trim()) docRemoveSection(d, parent);
+}
+
+// A Docs delete of blocks: replayed when it takes whole sections (every block a section's fill made; its
+// planted sections stay), sections never written, or single blocks whose paragraph the text has once.
+// false, changing nothing, otherwise.
+function docDeleteBlocks(d, ids) {
+  const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  const text = (section) => (section === null ? d.markdown : d.contents[section]);
+  const gone = new Set(ids);
+  const whole = new Set();
+  const single = [];
+  const unwritten = new Set();
+  for (const id of gone) {
+    const s = own(d.owner, id) ? d.owner[id] : null;
+    if (s !== null && d.own[s].every((x) => gone.has(x))) whole.add(s);
+    else if (own(d.place, id) && typeof text(d.place[id].section) === 'string' && docFindChunk(text(d.place[id].section), d.place[id].chunk) !== -1) single.push(id);
+    else if (s === null && own(d.idmap, id) && !own(d.contents, d.idmap[id])) unwritten.add(d.idmap[id]);
+    else return false;
+  }
+  for (const id of single) {
+    const { section, chunk } = d.place[id];
+    const source = text(section);
+    const at = typeof source === 'string' ? docFindChunk(source, chunk) : -1;
+    delete d.place[id];
+    if (at === -1) continue;
+    const next = docDropAt(source, at, chunk.length);
+    if (section === null) d.markdown = next;
+    else d.contents[section] = next;
+    if (own(d.owner, id)) { const s = d.owner[id]; d.own[s] = d.own[s].filter((x) => x !== id); delete d.owner[id]; }
+    if (section !== null && !next.trim()) docRemoveSection(d, section);
+  }
+  for (const s of whole) {
+    if (!own(d.contents, s)) continue;  // gone with a section removed before it
+    for (const x of d.own[s]) { delete d.owner[x]; delete d.place[x]; }
+    d.own[s] = [];
+    d.contents[s] = Array.from(d.contents[s].matchAll(DOC_PLACEHOLDER_RE), (m) => m[0]).join('\n\n');
+    if (!d.contents[s]) docRemoveSection(d, s);
+  }
+  for (const s of unwritten) docRemoveSection(d, s);
+  return true;
+}
+
+// A Docs insert before or after a block whose paragraph the text has once: a new section there, named
+// inserted<N> (<section>/inserted<N> inside a section). Its name, or null when the place can't be found.
+function docInsertSection(d, id, side) {
+  const place = Object.prototype.hasOwnProperty.call(d.place, id) ? d.place[id] : null;
+  const source = place ? (place.section === null ? d.markdown : d.contents[place.section]) : null;
+  const i = typeof source === 'string' ? docFindChunk(source, place.chunk) : -1;
+  if (i === -1) return null;
+  const blocks = place.section === null ? d.blocks : { ...(d.sectionBlocks[place.section] || {}) };
+  let n = 1;
+  while (Object.prototype.hasOwnProperty.call(blocks, `inserted${n}`)) n++;
+  const key = `inserted${n}`;
+  blocks[key] = { type: 'pending', intent: '' };
+  const token = `<?claude block ${key}?>`;
+  const end = i + place.chunk.length;
+  const next = side === 'after' ? source.slice(0, end) + '\n\n' + token + source.slice(end) : source.slice(0, i) + token + '\n\n' + source.slice(i);
+  if (place.section === null) { d.markdown = next; return key; }
+  d.contents[place.section] = next;
+  d.sectionBlocks[place.section] = blocks;
+  return `${place.section}/${key}`;
+}
+
+// The text a Docs operation writes: with.markdown, with.text, or (older calls) with.from.content, which a
+// find-and-replace takes only as text or markdown. undefined when there is none.
+function docOpText(w, find) {
+  if (typeof w.markdown === 'string') return w.markdown;
+  if (typeof w.text === 'string') return w.text;
+  const content = w.from && typeof w.from === 'object' ? w.from.content : undefined;
+  if (typeof content !== 'string') return undefined;
+  return !find || w.as === 'text' || w.as === 'markdown' ? content : undefined;
+}
+
+// Applies a Docs update's operations to a rebuilt document: a pending section filled with Markdown, a
+// find-and-replace of text (the nth match, the first by default), a delete of blocks, or an insert
+// of a new section beside a block (see docDeleteBlocks and docInsertSection). Anything else is left alone; after a delete or
+// insert that can't be replayed, so are the operations after it, which may build on it.
 // { changed, unreplayed }
 function applyDocOps(d, ops, ack) {
   const list = Array.isArray(ops) ? ops : [];
+  if (!d.own) d.own = {};
+  if (!d.owner) d.owner = {};
+  if (!d.place) {  // each top-level block's section (null: the document's own text) and paragraph, where known
+    d.place = {};
+    if (d.base) d.base.ids.forEach((id, i) => { d.place[id] = { section: null, chunk: d.base.chunks[i] }; });
+  }
+  // A section's planted placeholders (matched in order to the pending ids the reply gives) and own blocks.
+  const record = (section, content, local, index) => {
+    const planted = Array.from(content.matchAll(DOC_PLACEHOLDER_RE), (m) => m[1])
+      .filter((k) => local && Object.prototype.hasOwnProperty.call(local, k) && local[k] && typeof local[k] === 'object' && local[k].type === 'pending');
+    docPendingIds(ack, index).forEach((id, i) => { if (planted[i]) d.idmap[id] = `${section}/${planted[i]}`; });
+    const tops = docTopBlocks(ack, index);
+    d.own[section] = tops.filter((b) => !b.pending).map((b) => b.id);
+    for (const id of d.own[section]) d.owner[id] = section;
+    const chunks = content.split(/\n{2,}/).map((c) => c.trim()).filter(Boolean);
+    if (tops.length === chunks.length) tops.forEach((b, i) => { d.place[b.id] = { section, chunk: chunks[i] }; });
+  };
   let changed = false, unreplayed = list.length === 0;  // an update with no operations changed something else
   for (const [index, op] of list.entries()) {
-    const ok = op && typeof op === 'object' && op.op === 'replace' && op.target && typeof op.target === 'object';
-    const w = ok && op.with && typeof op.with === 'object' ? op.with : {};
-    const content = w.from && typeof w.from === 'object' ? w.from.content : undefined;
-    const ids = ok && Array.isArray(op.target.ids) ? op.target.ids : [];
-    if (ok && op.target.kind !== 'find' && ids.length === 1 && Object.prototype.hasOwnProperty.call(d.idmap, ids[0]) && typeof content === 'string') {
+    const target = op && typeof op === 'object' && op.target && typeof op.target === 'object' ? op.target : null;
+    const ids = target && Array.isArray(op.target.ids) ? op.target.ids : [];
+    const w = target && op.with && typeof op.with === 'object' ? op.with : {};
+    if (target && op.op === 'replace' && target.kind !== 'find' && ids.length === 1 && Object.prototype.hasOwnProperty.call(d.idmap, ids[0]) && typeof docOpText(w, false) === 'string') {
       const section = d.idmap[ids[0]];
+      const content = docOpText(w, false);
       const local = w.blocks && typeof w.blocks === 'object' ? w.blocks : null;
       d.contents[section] = content;
       d.sectionBlocks[section] = local;
-      // Placeholders the fill plants for later, matched in order to the ids its reply gives.
-      const planted = Array.from(content.matchAll(DOC_PLACEHOLDER_RE), (m) => m[1])
-        .filter((k) => local && Object.prototype.hasOwnProperty.call(local, k) && local[k] && typeof local[k] === 'object' && local[k].type === 'pending');
-      docPendingIds(ack, index).forEach((id, i) => { if (planted[i]) d.idmap[id] = `${section}/${planted[i]}`; });
+      record(section, content, local, index);
       changed = true;
-    } else if (ok && op.target.kind === 'find' && typeof op.target.text === 'string' && op.target.text && !op.target.within
-      && (w.as === 'text' || w.as === 'markdown') && typeof content === 'string') {
-      const nth = Number.isInteger(op.target.nth) && op.target.nth > 0 ? op.target.nth : 1;
-      const hit = docFindAll(d, op.target.text)[nth - 1];
+    } else if (target && op.op === 'replace' && target.kind === 'find' && typeof target.text === 'string' && target.text && !target.within
+      && typeof docOpText(w, true) === 'string') {
+      const content = docOpText(w, true);
+      const nth = Number.isInteger(target.nth) && target.nth > 0 ? target.nth : 1;
+      const hit = docFindAll(d, target.text)[nth - 1];
       if (!hit) { unreplayed = true; continue; }
-      const swap = (s) => s.slice(0, hit.at) + content + s.slice(hit.at + op.target.text.length);
+      const swap = (s) => s.slice(0, hit.at) + content + s.slice(hit.at + target.text.length);
       if (hit.section === null) d.markdown = swap(d.markdown);
       else d.contents[hit.section] = swap(d.contents[hit.section]);
+      changed = true;
+    } else if (target && op.op === 'delete' && target.kind === 'blocks' && ids.length && ids.every((id) => typeof id === 'string')) {
+      if (!docDeleteBlocks(d, ids)) { unreplayed = true; break; }
+      changed = true;
+    } else if (target && op.op === 'insert' && target.kind === 'blocks' && ids.length === 1 && typeof ids[0] === 'string'
+      && (op.side === 'after' || op.side === 'before') && op.source && typeof op.source === 'object' && typeof docOpText(op.source, false) === 'string') {
+      const section = docInsertSection(d, ids[0], op.side);
+      if (!section) { unreplayed = true; break; }
+      const content = docOpText(op.source, false);
+      const local = op.source.blocks && typeof op.source.blocks === 'object' ? op.source.blocks : null;
+      d.contents[section] = content;
+      d.sectionBlocks[section] = local;
+      record(section, content, local, index);
       changed = true;
     } else unreplayed = true;
   }

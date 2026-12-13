@@ -1293,7 +1293,7 @@ def claude_doc_created(inp, result, tool_use_id: str = "") -> Optional[dict]:
     doc = create.get("doc") if isinstance(create, dict) else None
     if not isinstance(doc, dict) or not isinstance(doc.get("markdown"), str):
         return None
-    blocks = doc.get("blocks") if isinstance(doc.get("blocks"), dict) else {}
+    blocks = dict(doc["blocks"]) if isinstance(doc.get("blocks"), dict) else {}
     hm = re.search(r"^#\s+(.+)$", doc["markdown"], re.M)
     title = str(create.get("name") or (hm.group(1) if hm else "") or "Document")
     text = result_text(result)
@@ -1303,7 +1303,7 @@ def claude_doc_created(inp, result, tool_use_id: str = "") -> Optional[dict]:
     ack = next((a for a in acks if isinstance(a, dict) and a.get("id") and isinstance(a.get("xml"), str)), None)
     if not ack:
         return {"key": f"doc:pending:{tool_use_id}", "title": title, "markdown": doc["markdown"], "blocks": blocks,
-                "url": "", "idmap": {}, "unconfirmed": True}
+                "url": "", "idmap": {}, "base": None, "unconfirmed": True}
     m = re.search(r"id='([^'.]+)\.", ack["xml"])
     session = ack.get("session") or (m.group(1) if m else "")
     pending_ids = [session + i if i.startswith(".") else i for i in re.findall(r"<pending id='([^']+)'", ack["xml"])]
@@ -1315,8 +1315,11 @@ def claude_doc_created(inp, result, tool_use_id: str = "") -> Optional[dict]:
     if not url:
         um = re.search(r"https://claude\.ai/artifact/[A-Za-z0-9_-]+", text)
         url = um.group(0) if um else ""
+    tops = [b[0] for b in doc_top_blocks(ack, 0)]
+    chunks = [c.strip() for c in re.split(r"\n{2,}", doc["markdown"]) if c.strip()]
+    base = {"ids": tops, "chunks": chunks} if tops and len(tops) == len(chunks) else None
     return {"key": f"doc:{ack['id']}", "title": title, "markdown": doc["markdown"], "blocks": blocks,
-            "url": str(url), "idmap": idmap, "unconfirmed": False}
+            "url": str(url), "idmap": idmap, "base": base, "unconfirmed": False}
 
 
 def render_doc_block(b) -> str:
@@ -1351,44 +1354,245 @@ def doc_find_all(d: dict, text: str) -> list:
     return sorted(hits, key=lambda h: h[0])
 
 
-def doc_pending_ids(ack, op: int) -> list:
-    """docPendingIds in export-core.js."""
+def doc_reply_part(ack, op: int):
+    """docReplyPart in export-core.js: (part of the reply's xml for one operation, full-id function) or None."""
     if not isinstance(ack, dict) or not isinstance(ack.get("xml"), str):
-        return []
+        return None
     xml = ack["xml"]
     parts = re.split(r"(?=<doc op=')", xml)
     mine = next((p for p in parts if p.startswith(f"<doc op='{op}'")), xml if len(parts) <= 2 else "")
     m = re.search(r"id='([^'.]+)\.", xml)
     session = ack["session"] if isinstance(ack.get("session"), str) else (m.group(1) if m else "")
-    return [i if not i.startswith(".") else session + i for i in re.findall(r"<pending id='([^']+)'", mine)]
+    return mine, (lambda i: session + i if i.startswith(".") else i)
+
+
+def doc_pending_ids(ack, op: int) -> list:
+    """docPendingIds in export-core.js."""
+    part = doc_reply_part(ack, op)
+    return [part[1](i) for i in re.findall(r"<pending id='([^']+)'", part[0])] if part else []
+
+
+def doc_top_blocks(ack, op: int) -> list:
+    """docTopBlocks in export-core.js: [(id, pending)]."""
+    part = doc_reply_part(ack, op)
+    if not part:
+        return []
+    out, depth = [], 0
+    for m in re.finditer(r"<(/?)([A-Za-z][\w-]*)([^>]*?)(/?)>", part[0]):
+        close, tag, attrs, self_close = m.groups()
+        if close:
+            depth = max(0, depth - 1)
+            continue
+        if tag == "doc":
+            depth = 0 if self_close else 1
+            continue
+        im = re.search(r"\bid='([^']+)'", attrs)
+        if depth == 1 and im:
+            out.append((part[1](im.group(1)), tag == "pending"))
+        if not self_close:
+            depth += 1
+    return out
+
+
+def doc_find_chunk(source: str, chunk: str) -> int:
+    """docFindChunk in export-core.js."""
+    found = -1
+    i = source.find(chunk)
+    while i != -1:
+        end = i + len(chunk)
+        if (i == 0 or source[i - 1] == "\n") and (end == len(source) or source[end] == "\n"):
+            if found != -1:
+                return -1
+            found = i
+        i = source.find(chunk, i + 1)
+    return found
+
+
+def doc_drop_at(source: str, i: int, length: int) -> str:
+    """docDropAt in export-core.js."""
+    start, end = i, i + length
+    while start > 0 and source[start - 1] == "\n":
+        start -= 1
+    if start == 0:
+        while end < len(source) and source[end] == "\n":
+            end += 1
+    return source[:start] + source[end:]
+
+
+def doc_drop_placeholder(source: str, key: str) -> str:
+    """docDropPlaceholder in export-core.js."""
+    token = f"<?claude block {key}?>"
+    i = source.find(token)
+    if i == -1:
+        return source
+    start, end = i, i + len(token)
+    while start > 0 and source[start - 1] == "\n":
+        start -= 1
+    if start == 0:
+        while end < len(source) and source[end] == "\n":
+            end += 1
+    return source[:start] + source[end:]
+
+
+def doc_remove_section(d: dict, name: str) -> None:
+    """docRemoveSection in export-core.js."""
+    slash = name.rfind("/")
+    parent = None if slash == -1 else name[:slash]
+    key = name[slash + 1:]
+    if parent is None:
+        d["markdown"] = doc_drop_placeholder(d["markdown"], key)
+    elif isinstance(d["contents"].get(parent), str):
+        d["contents"][parent] = doc_drop_placeholder(d["contents"][parent], key)
+    for k in list(d["contents"]):
+        if k == name or k.startswith(name + "/"):
+            del d["contents"][k]
+            d["section_blocks"].pop(k, None)
+    for k in list(d["own"]):
+        if k == name or k.startswith(name + "/"):
+            for i in d["own"][k]:
+                d["owner"].pop(i, None)
+            del d["own"][k]
+    for i, p in list(d["place"].items()):
+        if p["section"] is not None and (p["section"] == name or p["section"].startswith(name + "/")):
+            del d["place"][i]
+    if parent is not None and isinstance(d["contents"].get(parent), str) and not d["contents"][parent].strip():
+        doc_remove_section(d, parent)
+
+
+def doc_delete_blocks(d: dict, ids: list) -> bool:
+    """docDeleteBlocks in export-core.js."""
+    def text(section):
+        return d["markdown"] if section is None else d["contents"].get(section)
+    gone = list(dict.fromkeys(ids))
+    gone_set = set(gone)
+    whole, single, unwritten = [], [], []
+    for i in gone:
+        s = d["owner"].get(i)
+        if s is not None and all(x in gone_set for x in d["own"][s]):
+            if s not in whole:
+                whole.append(s)
+        elif i in d["place"] and isinstance(text(d["place"][i]["section"]), str) and doc_find_chunk(text(d["place"][i]["section"]), d["place"][i]["chunk"]) != -1:
+            single.append(i)
+        elif s is None and i in d["idmap"] and d["idmap"][i] not in d["contents"]:
+            if d["idmap"][i] not in unwritten:
+                unwritten.append(d["idmap"][i])
+        else:
+            return False
+    for i in single:
+        section, chunk = d["place"][i]["section"], d["place"][i]["chunk"]
+        source = text(section)
+        at = doc_find_chunk(source, chunk) if isinstance(source, str) else -1
+        del d["place"][i]
+        if at == -1:
+            continue
+        nxt = doc_drop_at(source, at, len(chunk))
+        if section is None:
+            d["markdown"] = nxt
+        else:
+            d["contents"][section] = nxt
+        if i in d["owner"]:
+            s = d["owner"].pop(i)
+            d["own"][s] = [x for x in d["own"][s] if x != i]
+        if section is not None and not nxt.strip():
+            doc_remove_section(d, section)
+    for s in whole:
+        if s not in d["contents"]:
+            continue
+        for x in d["own"][s]:
+            d["owner"].pop(x, None)
+            d["place"].pop(x, None)
+        d["own"][s] = []
+        d["contents"][s] = "\n\n".join(m.group(0) for m in DOC_PLACEHOLDER_RE.finditer(d["contents"][s]))
+        if not d["contents"][s]:
+            doc_remove_section(d, s)
+    for s in unwritten:
+        doc_remove_section(d, s)
+    return True
+
+
+def doc_insert_section(d: dict, target: str, side: str):
+    """docInsertSection in export-core.js."""
+    place = d["place"].get(target)
+    source = (d["markdown"] if place["section"] is None else d["contents"].get(place["section"])) if place else None
+    i = doc_find_chunk(source, place["chunk"]) if isinstance(source, str) else -1
+    if i == -1:
+        return None
+    blocks = d["blocks"] if place["section"] is None else dict(d["section_blocks"].get(place["section"]) or {})
+    n = 1
+    while f"inserted{n}" in blocks:
+        n += 1
+    key = f"inserted{n}"
+    blocks[key] = {"type": "pending", "intent": ""}
+    token = f"<?claude block {key}?>"
+    end = i + len(place["chunk"])
+    nxt = source[:end] + "\n\n" + token + source[end:] if side == "after" else source[:i] + token + "\n\n" + source[i:]
+    if place["section"] is None:
+        d["markdown"] = nxt
+        return key
+    d["contents"][place["section"]] = nxt
+    d["section_blocks"][place["section"]] = blocks
+    return f"{place['section']}/{key}"
+
+
+def doc_op_text(w: dict, find: bool):
+    """docOpText in export-core.js."""
+    if isinstance(w.get("markdown"), str):
+        return w["markdown"]
+    if isinstance(w.get("text"), str):
+        return w["text"]
+    frm = w.get("from") if isinstance(w.get("from"), dict) else {}
+    content = frm.get("content")
+    if not isinstance(content, str):
+        return None
+    return content if not find or w.get("as") in ("text", "markdown") else None
 
 
 def apply_doc_ops(d: dict, ops, ack=None) -> tuple:
     """applyDocOps in export-core.js: (changed, unreplayed)."""
     ops = ops if isinstance(ops, list) else []
+    d.setdefault("own", {})
+    d.setdefault("owner", {})
+    if "place" not in d:
+        d["place"] = {}
+        if d.get("base"):
+            for i, bid in enumerate(d["base"]["ids"]):
+                d["place"][bid] = {"section": None, "chunk": d["base"]["chunks"][i]}
+
+    def record(section, content, local, index):
+        planted = [k for k in DOC_PLACEHOLDER_RE.findall(content)
+                   if local and isinstance(local.get(k), dict) and local[k].get("type") == "pending"]
+        for i, pid in enumerate(doc_pending_ids(ack, index)):
+            if i < len(planted):
+                d["idmap"][pid] = f"{section}/{planted[i]}"
+        tops = doc_top_blocks(ack, index)
+        d["own"][section] = [i for i, pending in tops if not pending]
+        for i in d["own"][section]:
+            d["owner"][i] = section
+        chunks = [c.strip() for c in re.split(r"\n{2,}", content) if c.strip()]
+        if len(tops) == len(chunks):
+            for (bid, _), chunk in zip(tops, chunks):
+                d["place"][bid] = {"section": section, "chunk": chunk}
+
     changed, unreplayed = False, not ops
     for index, op in enumerate(ops):
-        ok = isinstance(op, dict) and op.get("op") == "replace" and isinstance(op.get("target"), dict)
-        target = op["target"] if ok else {}
-        w = op.get("with") if ok and isinstance(op.get("with"), dict) else {}
-        frm = w.get("from") if isinstance(w.get("from"), dict) else {}
-        content = frm.get("content")
-        ids = target.get("ids") if isinstance(target.get("ids"), list) else []
-        text = target.get("text")
-        nth = target.get("nth")
-        if ok and target.get("kind") != "find" and len(ids) == 1 and isinstance(ids[0], str) and ids[0] in d["idmap"] and isinstance(content, str):
+        target = op["target"] if isinstance(op, dict) and isinstance(op.get("target"), dict) else None
+        ids = target.get("ids") if target and isinstance(target.get("ids"), list) else []
+        w = op["with"] if target and isinstance(op.get("with"), dict) else {}
+        kind = op.get("op") if target else None
+        text = target.get("text") if target else None
+        nth = target.get("nth") if target else None
+        if (kind == "replace" and target.get("kind") != "find" and len(ids) == 1 and isinstance(ids[0], str)
+                and ids[0] in d["idmap"] and isinstance(doc_op_text(w, False), str)):
             section = d["idmap"][ids[0]]
+            content = doc_op_text(w, False)
             local = w.get("blocks") if isinstance(w.get("blocks"), dict) else None
             d["contents"][section] = content
             d["section_blocks"][section] = local
-            planted = [k for k in DOC_PLACEHOLDER_RE.findall(content)
-                       if local and isinstance(local.get(k), dict) and local[k].get("type") == "pending"]
-            for i, pid in enumerate(doc_pending_ids(ack, index)):
-                if i < len(planted):
-                    d["idmap"][pid] = f"{section}/{planted[i]}"
+            record(section, content, local, index)
             changed = True
-        elif (ok and target.get("kind") == "find" and isinstance(text, str) and text and not target.get("within")
-              and w.get("as") in ("text", "markdown") and isinstance(content, str)):
+        elif (kind == "replace" and target.get("kind") == "find" and isinstance(text, str) and text and not target.get("within")
+              and isinstance(doc_op_text(w, True), str)):
+            content = doc_op_text(w, True)
             n = nth if isinstance(nth, int) and not isinstance(nth, bool) and nth > 0 else 1
             hits = doc_find_all(d, text)
             if len(hits) < n:
@@ -1400,6 +1604,25 @@ def apply_doc_ops(d: dict, ops, ack=None) -> tuple:
             else:
                 c = d["contents"][section]
                 d["contents"][section] = c[:at] + content + c[at + len(text):]
+            changed = True
+        elif kind == "delete" and target.get("kind") == "blocks" and ids and all(isinstance(i, str) for i in ids):
+            if not doc_delete_blocks(d, ids):
+                unreplayed = True
+                break
+            changed = True
+        elif (kind == "insert" and target.get("kind") == "blocks" and len(ids) == 1 and isinstance(ids[0], str)
+              and op.get("side") in ("after", "before") and isinstance(op.get("source"), dict)
+              and isinstance(doc_op_text(op["source"], False), str)):
+            section = doc_insert_section(d, ids[0], op["side"])
+            if not section:
+                unreplayed = True
+                break
+            source = op["source"]
+            content = doc_op_text(source, False)
+            local = source.get("blocks") if isinstance(source.get("blocks"), dict) else None
+            d["contents"][section] = content
+            d["section_blocks"][section] = local
+            record(section, content, local, index)
             changed = True
         else:
             unreplayed = True

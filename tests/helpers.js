@@ -145,7 +145,8 @@ const withUploads = () => {
 const DOC_URL = 'https://claude.ai/artifact/TESTDOC123';
 const DOC_U = 'd0c00000-1111-4222-8333-444455556666';
 const OTHER_U = '0f0f0000-1111-4222-8333-444455556666';
-function docTools(prefix = 'mcp__Claude_Docs__', { node = 'node-1', title = 'Lorber Notes', idPrefix = '', realShape = false, frameUrl = DOC_URL } = {}) {
+// markdownShape: updates send with: { markdown }, as claude.ai's Docs tools do since December 2026.
+function docTools(prefix = 'mcp__Claude_Docs__', { node = 'node-1', title = 'Lorber Notes', idPrefix = '', realShape = false, frameUrl = DOC_URL, markdownShape = false } = {}) {
   const acks = [{ verdict: 'allow', minted: 'm1' }, { verdict: 'allow', id: node, rev: 1, session: 'sess',
     xml: "<doc><paragraph id='sess.0' heading='1'>Lorber …</paragraph><paragraph id='.5'><date id='.6' value='2026-11-08'/></paragraph><pending id='.10' intent='a'/><pending id='.11' intent='b'/></doc>" }];
   const batchResult = JSON.stringify(realShape ? { verdict: 'allow', acks, lids: {}, created: { verdict: 'allow', minted: DOC_U, bound: true }, frame: { slug: OTHER_U } }
@@ -155,7 +156,7 @@ function docTools(prefix = 'mcp__Claude_Docs__', { node = 'node-1', title = 'Lor
     markdown: '# ' + title + '\n\nA subtitle\n\n<?claude block asof?> · <?claude block me?>\n\n<?claude block s1?>\n\n<?claude block s2?>' } } }, batch: [] } };
   const result = (id, text) => ({ type: 'tool_result', tool_use_id: id, name: batch.name, content: [{ type: 'text', text }] });
   const update = (id, target, content, extra = {}) => ({ type: 'tool_use', id, name: prefix + 'update', input: { ref: { object: 'node', id: node }, engine: 'prose', container: { kind: 'project', id: 'proj' },
-    payload: JSON.stringify({ ops: [{ op: 'replace', target: { kind: 'blocks', ids: [target] }, with: { from: { kind: 'inline', content }, ...extra } }] }) } });
+    payload: JSON.stringify({ ops: [{ op: 'replace', target: { kind: 'blocks', ids: [target] }, with: markdownShape ? { markdown: content, ...extra } : { from: { kind: 'inline', content }, ...extra } }] }) } });
   const comment = { type: 'tool_use', id: idPrefix + 'c1', name: prefix + 'create', input: { object: 'utterance', container: { kind: 'project', id: 'proj' },
     payload: JSON.stringify({ value: { body: 'Table or prose?', parent: { object: 'node', id: node, anchor: { kind: 'find', text: 'Beta' } } } }) } };
   return { batch, batchResult: result(idPrefix + 'd1', batchResult), update, comment, result };
