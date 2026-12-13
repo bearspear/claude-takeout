@@ -6880,10 +6880,10 @@ const googleChat = () => Object.assign(turns(
 test('googleFilesOf lists the Google Docs, Sheets and Slides a chat made or edited, not ones it only read or failed to change', () => {
   const core = require('../export-core.js');
   assert.deepStrictEqual(plain(core.googleFilesOf(googleChat())), [
-    { kind: 'document', id: G_DOC, title: 'Town Hall Notes', made: true, edited: true },
-    { kind: 'document', id: G_EDITED, title: '', made: false, edited: true },
-    { kind: 'spreadsheets', id: G_SHEET, title: 'Motions log', made: false, edited: true },
-    { kind: 'presentation', id: G_COPY, title: 'Copy of deck', made: true, edited: false },
+    { kind: 'document', id: G_DOC, title: 'Town Hall Notes', made: true, edited: true, calls: ['c1', 'u1'] },
+    { kind: 'document', id: G_EDITED, title: '', made: false, edited: true, calls: ['u2'] },
+    { kind: 'spreadsheets', id: G_SHEET, title: 'Motions log', made: false, edited: true, calls: ['s1'] },
+    { kind: 'presentation', id: G_COPY, title: 'Copy of deck', made: true, edited: false, calls: ['k1'] },
   ]);
   assert.deepStrictEqual(plain(core.googleFilesOf(oneMessage([use('x', 'mcp__Google_Docs__update_doc', { documentId: '../etc/passwd' }), gResult('x', {})]))), [], 'an id that is not a Google id');
   assert.deepStrictEqual(plain(core.googleFilesOf({ chat_messages: [] })), []);
@@ -6914,7 +6914,29 @@ test('an export saves each Google file a chat made or edited in google/, in the 
     return missing();
   }]] });
   popup.sandbox.chrome.permissions = { contains: async () => true };
-  const { written, output } = await runFolder(popup, googleChat());
+  const { written, output, chat } = await runFolder(popup, googleChat());
+  // The viewer: one file per Google file, previewed as its PDF, with every saved format and the Google link, its card
+  // after the chat's last call that made or changed it.
+  const gfiles = Object.entries(chat.files).filter(([, f]) => f.google);
+  assert.deepStrictEqual(plain(gfiles.map(([, f]) => [f.name, f.kind, f.versions.map((v) => v.href), f.google.label, f.google.formats.map((x) => `${x.format}:${x.href}`), f.google.url, f.shared])), [
+    ['Town Hall Notes – Dec 10.pdf', 'pdf', ['google/Town_Hall_Notes_Dec_10.pdf'], 'Google Doc',
+      ['docx:google/Town_Hall_Notes_Dec_10.docx', 'pdf:google/Town_Hall_Notes_Dec_10.pdf', 'md:google/Town_Hall_Notes_Dec_10.md'], `https://docs.google.com/document/d/${G_DOC}/edit`, true],
+    ['Budget notes.pdf', 'pdf', ['google/Budget_notes.pdf'], 'Google Doc',
+      ['docx:google/Budget_notes.docx', 'pdf:google/Budget_notes.pdf', 'md:google/Budget_notes.md'], `https://docs.google.com/document/d/${G_EDITED}/edit`, true],
+    ['Motions log.pdf', 'pdf', ['google/Motions_log.pdf'], 'Google Sheet',
+      ['xlsx:google/Motions_log.xlsx', 'pdf:google/Motions_log.pdf'], `https://docs.google.com/spreadsheets/d/${G_SHEET}/edit`, true],
+    ['Copy of deck', 'missing', [null], 'Google Slides', [], `https://docs.google.com/presentation/d/${G_COPY}/edit`, true],
+  ]);
+  // Viewer tool blocks in order, paired with the chat's tool calls in order.
+  const callIds = googleChat().chat_messages.flatMap((m) => m.content.filter((b) => b.type === 'tool_use').map((b) => b.id));
+  const cardAfter = (toolId) => {
+    let n = 0;
+    for (const m of chat.messages) for (const [i, b] of m.blocks.entries()) if (b.t === 'tool' && callIds[n++] === toolId) return m.blocks[i + 1];
+    return null;
+  };
+  const townHall = gfiles[0][0];
+  assert.deepStrictEqual(plain(cardAfter('u1')), { t: 'card', file: townHall, version: 0 });
+  assert.notDeepStrictEqual(plain(cardAfter('c1')), { t: 'card', file: townHall, version: 0 }, 'one card, after the last call');
   assert.deepStrictEqual(Object.keys(written).filter((n) => n.startsWith('google/')).sort(), [
     'google/Budget_notes.docx', 'google/Budget_notes.md', 'google/Budget_notes.pdf',
     'google/Motions_log.pdf', 'google/Motions_log.xlsx',

@@ -16,6 +16,9 @@ const DOCX = Buffer.concat([Buffer.from('PK\u0003\u0004'), Buffer.alloc(2048, 7)
 const PDF = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(1024, 9)]);
 const MD = Buffer.from('# Town Hall Notes\n\nNew location.\n');
 const BODY = { docx: [DOCX, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'], pdf: [PDF, 'application/pdf'], md: [MD, 'text/markdown; charset=utf-8'] };
+const { buildHtml } = require('./make-viewer.js');
+const MINIMAL_PDF = '%PDF-1.1\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n';
+const cleanup = [];
 const reply = (id, body, isError = false) => ({ type: 'tool_result', tool_use_id: id, is_error: isError, content: [{ type: 'text', text: JSON.stringify(body) }] });
 const chat = {
   uuid: CHAT, name: 'Town hall notes', model: 'claude-x', created_at: '2026-12-12T00:00:00Z', updated_at: '2026-12-12T00:00:00Z', settings: {}, current_leaf_message_uuid: 'm2',
@@ -101,10 +104,42 @@ const chat = {
     check('that doc is a warning with its link', /Google Doc edited in this chat not saved: Google sent a page instead of the file/.test(errors) && errors.includes(`https://docs.google.com/document/d/${LOCKED}/edit`), errors.slice(0, 400));
     const readme = Object.entries(files).find(([k]) => k.endsWith('README.md'));
     check('the README lists both Google files', readme && /## Google files \(2\)/.test(readme[1].text) && readme[1].text.includes('(google/Town_Hall_Notes_Dec_10.docx)'), readme ? '' : 'no README');
+    // The viewer, built as an export builds it, opened from disk: the card, its links and the panel.
+    const vdir = fs.mkdtempSync(path.join(os.tmpdir(), 'takeout-google-viewer-'));
+    cleanup.push(vdir);
+    fs.mkdirSync(path.join(vdir, 'google'));
+    fs.writeFileSync(path.join(vdir, 'google', 'Town_Hall_Notes.pdf'), MINIMAL_PDF);
+    fs.writeFileSync(path.join(vdir, 'google', 'Town_Hall_Notes.docx'), DOCX);
+    fs.writeFileSync(path.join(vdir, 'google', 'Town_Hall_Notes.md'), MD);
+    const gctx = { googleFiles: [
+      { id: DOC, calls: ['c1', 'u1'], name: 'Town Hall Notes', label: 'Google Doc', how: 'made and edited', link: `https://docs.google.com/document/d/${DOC}/edit`,
+        saved: [{ format: 'docx', path: 'google/Town_Hall_Notes.docx' }, { format: 'pdf', path: 'google/Town_Hall_Notes.pdf' }, { format: 'md', path: 'google/Town_Hall_Notes.md', text: MD.toString() }], failed: [] },
+      { id: LOCKED, calls: ['u2'], name: 'Google Doc 1LockedD', label: 'Google Doc', how: 'edited', link: `https://docs.google.com/document/d/${LOCKED}/edit`, saved: [], failed: [] },
+    ] };
+    fs.writeFileSync(path.join(vdir, 'viewer.html'), buildHtml([chat], '2026-12-13T12:00:00Z', () => gctx));
+    const vp = await ctx.newPage();
+    const pageErrors = [];
+    vp.on('pageerror', (e) => pageErrors.push(e.message));
+    await vp.goto('file://' + path.join(vdir, 'viewer.html'));
+    await vp.waitForSelector('.art');
+    const cards = await vp.$$eval('.art', (a) => a.map((c) => [c.querySelector('b').textContent, c.querySelector('small').textContent]));
+    check('viewer: a card per Google file, named and labelled', JSON.stringify(cards) === JSON.stringify([['Town Hall Notes.pdf', 'Google Doc · PDF'], ['Google Doc 1LockedD', 'Google Doc · Not in this export']]), JSON.stringify(cards));
+    const links = await vp.$$eval('.google-link', (b) => b.map((x) => Array.from(x.querySelectorAll('a'), (a) => `${a.textContent}=${a.getAttribute('href')}`)));
+    check('viewer: links to each saved format and to Google under the card', JSON.stringify(links[0]) === JSON.stringify(['DOCX=google/Town_Hall_Notes.docx', 'PDF=google/Town_Hall_Notes.pdf', 'MD=google/Town_Hall_Notes.md', `Open on Google=https://docs.google.com/document/d/${DOC}/edit`]), JSON.stringify(links));
+    check('viewer: a file not saved still links to Google', JSON.stringify(links[1]) === JSON.stringify([`Open on Google=https://docs.google.com/document/d/${LOCKED}/edit`]), JSON.stringify(links[1]));
+    await vp.click('.art >> nth=0');
+    await vp.waitForSelector('#panel-body iframe.preview');
+    check('viewer: the panel previews the PDF', (await vp.$eval('#panel-body iframe.preview', (f) => f.getAttribute('src'))) === 'google/Town_Hall_Notes.pdf');
+    check('viewer: the panel says what it is and links the formats', /Google Doc made and edited in this chat, saved from Google as it was at the export/.test(await vp.textContent('#panel-body'))
+      && (await vp.$$('#panel-body .google-link a')).length === 4);
+    await vp.click('#files-button');
+    const listed = await vp.textContent('#files-menu');
+    check('viewer: the Files list has both', listed.includes('Town Hall Notes.pdf') && listed.includes('Google Doc 1LockedD'), listed.slice(0, 300));
+    check('viewer: no page errors', pageErrors.length === 0, pageErrors.join(' | '));
     check('no request went anywhere unmocked', !seen.some((s) => s.host === 'unmocked'), JSON.stringify(seen.filter((s) => s.host === 'unmocked')));
     check('the result is amber for the one warning', (await panel.$eval('#chatCard', (e) => e.dataset.tone)) === 'warn', await panel.textContent('#status'));
   } catch (e) { failed++; console.log('HARNESS ERROR', e.message); }
-  finally { await ctx.close(); fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(ext, { recursive: true, force: true }); }
+  finally { await ctx.close(); fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(ext, { recursive: true, force: true }); for (const d of cleanup) fs.rmSync(d, { recursive: true, force: true }); }
   console.log(failed ? `\n${failed} failed` : '\nall passed');
   process.exit(failed ? 1 : 0);
 })();

@@ -3322,6 +3322,8 @@ async function populateConversationFolder(folder, data, onProgress = null, organ
       webImages,
       toolImages,
       deliveries: buildViewerDeliveries(savedDeliveries),
+      googleFiles: googleFiles.map((e) => ({ id: e.id, calls: e.calls, name: e.name, label: GOOGLE_FORMATS[e.kind].label, how: googleFileHow(e),
+        link: e.link, saved: e.saved, failed: e.failed, none: e.none })),
       heredocs: heredocFiles,
       docKey: claudeDocKey,
       widgetFile,
@@ -3663,7 +3665,7 @@ async function fetchGoogleExport(f, format, account) {
   }
 }
 
-// Returns [{ kind, id, title, made, edited, link, name, saved: [{ format, path }], failed: [formats], none }]: none when
+// Returns [{ kind, id, title, made, edited, calls, link, name, saved: [{ format, path, text }], failed: [formats], none }]: none when
 // Settings chose no format for its kind. The first format finds the account that has the file; the others use it.
 async function saveGoogleFiles(folder, data, errorCollector, onProgress = null, formats = googleFormatsOf(settings.googleFormats)) {
   const files = googleFilesOf(data);
@@ -3696,7 +3698,12 @@ async function saveGoogleFiles(folder, data, errorCollector, onProgress = null, 
     let base = safeFileTitle(got.name) || safeFileTitle(f.title) || `Google_${f.id.slice(0, 8)}`;
     for (let n = 2; taken.has(base.toLowerCase()); n++) base = `${safeFileTitle(got.name) || safeFileTitle(f.title) || `Google_${f.id.slice(0, 8)}`}_${n}`;
     taken.add(base.toLowerCase());
-    const keep = (format, bytes) => { folder.file(`google/${base}.${format}`, bytes); entry.saved.push({ format, path: `google/${base}.${format}` }); };
+    // Text formats keep their text for the viewer.
+    const textOf = (format, bytes) => {
+      if (format !== 'md' && format !== 'txt') return null;
+      try { return typeof TextDecoder === 'function' ? new TextDecoder().decode(bytes) : null; } catch (e) { return null; }
+    };
+    const keep = (format, bytes) => { folder.file(`google/${base}.${format}`, bytes); entry.saved.push({ format, path: `google/${base}.${format}`, text: textOf(format, bytes) }); };
     keep(wanted[0], got.bytes);
     for (const format of wanted.slice(1)) {
       try { keep(format, (await fetchGoogleExport(f, format, account)).bytes); } catch (e) {

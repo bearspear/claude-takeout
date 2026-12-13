@@ -209,7 +209,7 @@ Unzip and you'll see something like this:
 │   ├── booklet_v2.html             ⎬ Per-turn snapshots — see "Per-turn artifact versions" below
 │   └── booklet_v3.html             ⎭
 │
-├── google/                         Google Docs, Sheets and Slides the chat made or edited, as they are now (Settings > Google files picks the formats)
+├── google/                         Google Docs, Sheets and Slides the chat made or edited, as they are now (Settings > Google files picks the formats; the viewer shows each as a card)
 │
 ├── attachments/
 │   ├── p01_pasted_notes.txt        Files you pasted into a prompt (prefix = prompt number)

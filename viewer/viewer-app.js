@@ -358,6 +358,28 @@ function renderPublished(page) {
   return box;
 }
 
+// The links under a Google file's card and atop its panel: each saved format (relative links the viewer may open)
+// and its page on Google.
+const GOOGLE_PAGE_URL = /^https:\/\/docs\.google\.com\/(document|spreadsheets|presentation)\/d\/[A-Za-z0-9_-]{20,128}\/edit$/;
+function googleLinks(file) {
+  if (!file || !file.google) return null;
+  const box = el('div', 'page-link google-link');
+  const formats = (Array.isArray(file.google.formats) ? file.google.formats : []).filter(f => f && openableHref(f.href));
+  if (formats.length) box.append(el('span', '', 'Saved as'));
+  for (const f of formats) {
+    const a = el('a', 'format', String(f.format || '').toUpperCase());
+    a.href = f.href; a.target = '_blank'; a.rel = 'noopener';
+    box.append(a);
+  }
+  const url = String(file.google.url || '');
+  if (GOOGLE_PAGE_URL.test(url)) {
+    const a = el('a', '', 'Open on Google');
+    a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+    box.append(icon('globe'), a);
+  }
+  return box.childNodes.length ? box : null;
+}
+
 // The links under a published page's card: Open artifact, when the page is one of the export's artifacts (its page
 // on the Artifacts screen), and the claude.ai link, the one place the message links the page.
 const PAGE_URL = /^https:\/\/claude\.ai\/artifact\/[A-Za-z0-9_-]{1,64}$/;
@@ -1357,7 +1379,7 @@ function renderPart(node, blocks, chat, sources, first) {
     else if (block.t === 'card') {
       const card = renderCard(block, chat);
       if (card) node.append(card);
-      const link = card && pageLink(chat.files[block.file]);
+      const link = card && (pageLink(chat.files[block.file]) || googleLinks(chat.files[block.file]));
       if (link) node.append(link);
     }
   }
@@ -1906,6 +1928,16 @@ function renderPanelBody(chat, file, version, shape) {
     if (file.flag) body.prepend(el('div', file.flag === 'draft' || file.flag === 'helper' ? 'file-note' : 'file-note flag-note', flagNote(file)));
     if (file.published && file.published.needsRuntime && !typed) body.prepend(el('div', 'file-note', 'This page uses claude.ai to run, so the preview here may not work. Open it on claude.ai.'));
     if (file.published && version.same) body.prepend(el('div', 'file-note', 'Same as published: claude.ai published this file as Claude wrote it.'));
+    if (file.google) {
+      const g = file.google;
+      const links = googleLinks(file);
+      const saved = file.kind !== 'missing';
+      const note = el('div', 'file-note', saved
+        ? `${g.label || 'Google file'} ${g.how || 'made'} in this chat, saved from Google as it was at the export.`
+        : g.none ? `${g.label || 'Google file'} ${g.how || 'made'} in this chat. No format was chosen in Settings, so it wasn't downloaded.`
+          : `${g.label || 'Google file'} ${g.how || 'made'} in this chat. It couldn't be downloaded; see errors.txt.`);
+      body.prepend(...[note, links].filter(Boolean));
+    }
   };
   if (shape.missing) body.replaceChildren(el('div', 'file-missing', 'This file is not in this export.'));
   else if (typed && (panelView === 'preview' || !shape.views.length)) {
@@ -1920,7 +1952,7 @@ function renderPanelBody(chat, file, version, shape) {
     colorWhenSeen(code, languageOfFile(file.name));
     body.replaceChildren(...(shape.note ? [el('div', 'file-note', shape.note)] : []), code);
   }
-  if (!shape.missing) flagged();
+  if (!shape.missing || file.google) flagged();  // a Google file not saved still gets its note and link
   body.scrollTop = 0;
 }
 

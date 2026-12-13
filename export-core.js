@@ -1099,7 +1099,8 @@ function attachmentName(att) {
 // Made: a Google Drive create_file or copy_file whose reply is a Google Docs, Sheets or Slides file (a file uploaded
 // as it is, such as a .docx or .pdf, is not one). Edited: a Docs, Sheets or Slides call that changes the file and
 // didn't fail. Reads and searches don't count. Titles come from any Drive reply about the file ('' if none).
-// [{ kind: 'document' | 'spreadsheets' | 'presentation', id, title, made, edited }], in the order they became so.
+// [{ kind: 'document' | 'spreadsheets' | 'presentation', id, title, made, edited, calls }], in the order they became
+// so; calls: the tool_use ids that made or changed it, in chain order.
 const GOOGLE_KIND_BY_MIME = {
   'application/vnd.google-apps.document': 'document',
   'application/vnd.google-apps.spreadsheet': 'spreadsheets',
@@ -1115,10 +1116,11 @@ function googleFilesOf(data) {
   for (const m of chain) for (const b of m.content || []) if (b && b.type === 'tool_result' && b.tool_use_id) results.set(b.tool_use_id, b);
   const files = new Map();
   const titles = new Map();
-  const add = (kind, id, how) => {
+  const add = (kind, id, how, call) => {
     if (!GOOGLE_ID_RE.test(id)) return;
-    const f = files.get(id) || { kind, id, made: false, edited: false };
+    const f = files.get(id) || { kind, id, made: false, edited: false, calls: [] };
     f[how] = true;
+    if (call != null && !f.calls.includes(call)) f.calls.push(call);
     files.set(id, f);
   };
   for (const m of chain) {
@@ -1133,13 +1135,13 @@ function googleFilesOf(data) {
       if (reply && typeof reply === 'object' && typeof reply.id === 'string' && typeof reply.title === 'string') titles.set(reply.id, reply.title);
       if (result && result.is_error) continue;
       if (app === 'Drive') {
-        if ((action === 'create_file' || action === 'copy_file') && reply && typeof reply.id === 'string' && GOOGLE_KIND_BY_MIME[reply.mimeType]) add(GOOGLE_KIND_BY_MIME[reply.mimeType], reply.id, 'made');
+        if ((action === 'create_file' || action === 'copy_file') && reply && typeof reply.id === 'string' && GOOGLE_KIND_BY_MIME[reply.mimeType]) add(GOOGLE_KIND_BY_MIME[reply.mimeType], reply.id, 'made', b.id);
       } else if (GOOGLE_EDIT_ACTION_RE.test(action) && typeof input[GOOGLE_EDITORS[app][1]] === 'string') {
-        add(GOOGLE_EDITORS[app][0], input[GOOGLE_EDITORS[app][1]], 'edited');
+        add(GOOGLE_EDITORS[app][0], input[GOOGLE_EDITORS[app][1]], 'edited', b.id);
       }
     }
   }
-  return Array.from(files.values(), (f) => ({ kind: f.kind, id: f.id, title: titles.get(f.id) || '', made: f.made, edited: f.edited }));
+  return Array.from(files.values(), (f) => ({ kind: f.kind, id: f.id, title: titles.get(f.id) || '', made: f.made, edited: f.edited, calls: f.calls }));
 }
 
 // The JSON value at the start of text, which may go on with plain words after it. null if none.

@@ -80,6 +80,12 @@
 //   ctx.project: { name, fileDir, fileNames, docs: [{ name, text }], instructions, id?, description?, updated? }, fileDir relative to the chat folder;
 //                id (project uuid), description and updated (ISO time) are copied when strings;
 //                instructions: the project's prompt template ('' when none), cut at TEXT_EMBED_LIMIT
+//   ctx.googleFiles: the Google Docs, Sheets and Slides the chat made or edited (saveGoogleFiles in popup.js),
+//                [{ id, calls: [tool_use id], name, label ('Google Doc' ...), how, link (its docs.google.com page), saved:
+//                [{ format, path ('google/<name>.<format>'), text (md and txt) }], failed: [format], none }]. Each gets one
+//                GenFile (key google:<id>, shared) with its card after the last call on the active branch: named
+//                <name>.<format> and previewed as its PDF, else its MD, else its first format, and google: { url, label,
+//                how, formats: [{ format, href }], failed, none }; nothing saved: a missing file with the same google.
 //   ctx.published: the pages the chat published (savePublishedPages in popup.js, chatFromDisk in tools/archive-lib.js),
 //                [{ uuid, title, url, current, dir, versions: [{ label, order, startSaved, same, writtenAs, incomplete,
 //                needsRuntime, text, folderName, publishes: [{ messageUuid, toolUseId }] }] }], dir relative to the chat
@@ -348,6 +354,23 @@
 
   const missingFile = name => ({ name, kind: 'missing', versions: [{ label: '', text: null, href: null }] });
 
+  // A Google file (ctx.googleFiles) as its card's GenFile. The url is kept only as a docs.google.com page.
+  const GOOGLE_URL = /^https:\/\/docs\.google\.com\/(document|spreadsheets|presentation)\/d\/[A-Za-z0-9_-]{20,128}\/edit$/;
+  function googleGenFile(g, folder) {
+    const formats = (Array.isArray(g.saved) ? g.saved : [])
+      .filter(x => x && typeof x.format === 'string' && /^[a-z]{2,5}$/.test(x.format) && typeof x.path === 'string')
+      .map(x => ({ format: x.format, href: relHref(folder, x.path), text: typeof x.text === 'string' ? x.text : null }))
+      .filter(x => x.href);
+    const label = typeof g.label === 'string' && g.label ? g.label : 'Google file';
+    const display = String(g.name || label);
+    const google = { url: GOOGLE_URL.test(String(g.link || '')) ? String(g.link) : '', label, how: String(g.how || ''),
+      formats: formats.map(({ format, href }) => ({ format, href })), failed: (Array.isArray(g.failed) ? g.failed : []).filter(f => typeof f === 'string'), none: !!g.none };
+    const primary = formats.find(x => x.format === 'pdf') || formats.find(x => x.format === 'md') || formats[0];
+    if (!primary) return { ...missingFile(display), google };
+    const name = `${display}.${primary.format}`;
+    return { name, kind: kindFor(name, null, primary.text !== null), versions: [{ label: '', text: primary.text, href: primary.href }], google };
+  }
+
   // A PublishedEntry (ctx.published) as its card's GenFile: { versions (sorted by order), build() -> GenFile }, or null
   // with no versions. hrefOf(name): a written file's link (a same version's).
   function publishedFile(entry, folder, hrefOf) {
@@ -457,6 +480,14 @@
     // Off the active branch: the last off-branch file at each path, for a present_files there.
     const offBranch = new Map(); // path -> { key, build }
 
+    // Google files: the last call that made or changed each, by its tool_use id.
+    const googleAt = new Map();
+    for (const g of Array.isArray(c.googleFiles) ? c.googleFiles : []) {
+      if (!g || typeof g.id !== 'string' || !Array.isArray(g.calls) || !g.calls.length) continue;
+      const onChain = g.calls.filter(id => chain.some(m => (Array.isArray(m.content) ? m.content : []).some(b => b && b.type === 'tool_use' && b.id === id)));
+      if (onChain.length) googleAt.set(onChain[onChain.length - 1], g);
+    }
+
     // Published pages: each publish_files call, by its tool_use id, to its page and the version it made.
     const pageOf = new Map(); // toolUseId -> { key, build, version }, version an index in the page's sorted versions
     for (const entry of Array.isArray(c.published) ? c.published : []) {
@@ -495,6 +526,14 @@
         const input = b.input && typeof b.input === 'object' ? b.input : {};
         const bash = isBash(b.name);
         if (failed.has(b.id) && !bash) continue;
+
+        if (active && googleAt.has(b.id)) {
+          const g = googleAt.get(b.id);
+          const madeAt = m.uuid;
+          touch(after, 'google:' + g.id, () => ({ ...googleGenFile(g, folder), madeAt }), 0);
+          sharedKeys.add('google:' + g.id);
+          continue;
+        }
 
         // Keys in artifactIndex are extractArtifacts' state keys.
         // A publish that savePublishedPages saw: its page's card, which carries the claude.ai link.

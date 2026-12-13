@@ -938,6 +938,10 @@ function fileViews(kind, version) {
 const KIND_WORDS = { html: 'Document', md: 'Document', pdf: 'Document', svg: 'Image', image: 'Image', audio: 'Audio', video: 'Video', code: 'Code', react: 'Component', mermaid: 'Diagram', binary: 'File' };
 
 function fileKindLabel(file) {
+  if (file.google) {
+    const gext = (/\.([a-z0-9]{1,6})$/i.exec(file.name || '') || [])[1];
+    return [file.google.label || 'Google file', file.kind === 'missing' ? 'Not in this export' : gext && gext.toUpperCase()].filter(Boolean).join(' · ');
+  }
   if (file.published) return file.kind === 'missing' ? 'Published page · Not in this export' : 'Published page';
   if (file.kind === 'missing') return 'Not in this export';
   const ext = (/\.([a-z0-9]{1,6})$/i.exec(file.name || '') || [])[1];
