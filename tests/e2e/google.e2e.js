@@ -1,0 +1,102 @@
+// Real extension in Chromium against a mock claude.ai and a mock Google: a chat's Google Doc is downloaded from
+// docs.google.com's export link with the browser's Google cookies into google/ of a single-chat ZIP; a doc Google
+// answers with a sign-in page is tried with the other signed-in accounts, then is a warning with its link.
+// Google's real export redirects to a one-time googleusercontent.com address; Playwright can't intercept the hop a
+// mocked redirect makes from an extension page, so the mock serves the file directly. Following the real redirect
+// was checked in Chrome against Google itself (fetch with redirect: 'follow' and the https permission).
+// The optional https permission is granted by loading a copy of the extension that lists it as required.
+const { chromium } = require(process.env.PW);
+const fs = require('fs'), os = require('os'), path = require('path');
+const SRC = process.env.EXT_DIR ? path.resolve(process.env.EXT_DIR) : path.resolve(__dirname, '..', '..');
+const ORG = '11111111-1111-4111-8111-111111111111';
+const CHAT = 'abababab-0000-4000-8000-000000000001';
+const DOC = '1GoodDocAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+const LOCKED = '1LockedDocBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
+const DOCX = Buffer.concat([Buffer.from('PK\u0003\u0004'), Buffer.alloc(2048, 7)]);
+const reply = (id, body, isError = false) => ({ type: 'tool_result', tool_use_id: id, is_error: isError, content: [{ type: 'text', text: JSON.stringify(body) }] });
+const chat = {
+  uuid: CHAT, name: 'Town hall notes', model: 'claude-x', created_at: '2026-12-12T00:00:00Z', updated_at: '2026-12-12T00:00:00Z', settings: {}, current_leaf_message_uuid: 'm2',
+  chat_messages: [
+    { uuid: 'm1', parent_message_uuid: null, sender: 'human', created_at: '2026-12-12T00:00:00Z', content: [{ type: 'text', text: 'Put it in Google Docs' }], attachments: [], files: [], files_v2: [] },
+    { uuid: 'm2', parent_message_uuid: 'm1', sender: 'assistant', created_at: '2026-12-12T00:00:01Z', attachments: [], files: [], files_v2: [], content: [
+      { type: 'tool_use', id: 'c1', name: 'mcp__Google_Drive__create_file', input: { title: 'Town Hall Notes', base64Content: 'x', contentMimeType: 'text/html' } },
+      reply('c1', { id: DOC, title: 'Town Hall Notes', mimeType: 'application/vnd.google-apps.document' }),
+      { type: 'tool_use', id: 'u1', name: 'mcp__Google_Docs__update_doc', input: { documentId: DOC, requests: [] } }, reply('u1', { replies: [] }),
+      { type: 'tool_use', id: 'u2', name: 'mcp__Google_Docs__update_doc', input: { documentId: LOCKED, requests: [] } }, reply('u2', { replies: [] }),
+      { type: 'text', text: 'Done.' }] },
+  ],
+};
+
+(async () => {
+  // A copy of the extension with the optional https permission granted at install.
+  const ext = fs.mkdtempSync(path.join(os.tmpdir(), 'takeout-google-ext-'));
+  fs.cpSync(SRC, ext, { recursive: true, filter: (p) => !/(^|\/)(\.git|node_modules|tests|dist|\.claude|\.superpowers)(\/|$)/.test(path.relative(SRC, p)) });
+  const manifest = JSON.parse(fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8'));
+  manifest.host_permissions = [...new Set([...(manifest.host_permissions || []), 'https://*/*'])];
+  fs.writeFileSync(path.join(ext, 'manifest.json'), JSON.stringify(manifest, null, 2));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'takeout-google-e2e-'));
+  const ctx = await chromium.launchPersistentContext(dir, { headless: false, executablePath: process.env.CHROME_EXE, acceptDownloads: true,
+    args: ['--headless=new', `--disable-extensions-except=${ext}`, `--load-extension=${ext}`] });
+  let failed = 0;
+  const check = (n, ok, x = '') => { if (!ok) failed++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${n} ${ok ? '' : x}`); };
+  const seen = [];
+  try {
+    await ctx.addCookies([{ name: 'lastActiveOrg', value: ORG, url: 'https://claude.ai' },
+      { name: 'SID', value: 'signed-in', domain: '.google.com', path: '/', secure: true, sameSite: 'None' }]);
+    // Nothing leaves the machine: anything not mocked below is refused.
+    await ctx.route(/^https?:\/\//, (r) => { seen.push({ host: 'unmocked', url: new URL(r.request().url()).host }); return r.abort(); });
+    await ctx.route('https://claude.ai/**', (r) => {
+      const u = r.request().url();
+      if (u.includes(`chat_conversations/${CHAT}`)) return r.fulfill({ json: chat });
+      if (u.includes('/api/')) return r.fulfill({ status: 404, json: {} });
+      return r.fulfill({ contentType: 'text/html', body: '<!doctype html><title>m</title>mock' });
+    });
+    await ctx.route('https://docs.google.com/**', async (r) => {
+      const u = r.request().url();
+      const cookie = (await r.request().allHeaders()).cookie || '';
+      seen.push({ host: 'docs', locked: u.includes(LOCKED), cookie: /SID=signed-in/.test(cookie), authuser: (/authuser=(\d)/.exec(u) || [, ''])[1] });
+      if (!/SID=signed-in/.test(cookie) || u.includes(LOCKED)) return r.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>Sign in</title>accounts.google.com' });
+      return r.fulfill({ status: 200, contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        headers: { 'content-disposition': `attachment; filename="x.docx"; filename*=UTF-8''${encodeURIComponent('Town Hall Notes – Dec 10.docx')}` }, body: DOCX });
+    });
+    const claude = await ctx.newPage();
+    await claude.goto(`https://claude.ai/chat/${CHAT}`);
+    await claude.waitForTimeout(800);
+    const sw = ctx.serviceWorkers()[0] || await ctx.waitForEvent('serviceworker');
+    const id = new URL(sw.url()).host;
+    const pp = ctx.waitForEvent('page', (p) => p.url().includes('sidepanel.html'));
+    await sw.evaluate((u) => chrome.windows.create({ url: u, focused: false }), `chrome-extension://${id}/sidepanel.html`);
+    const panel = await pp;
+    await panel.waitForLoadState('load');
+    await panel.waitForTimeout(300);
+    check('the permission is granted in this copy', await panel.evaluate(() => chrome.permissions.contains({ origins: ['https://*/*'] })));
+    await panel.evaluate(() => { const real = chrome.tabs.query.bind(chrome.tabs); chrome.tabs.query = async () => (await real({ url: 'https://claude.ai/*' })).slice(0, 1); return requestData(); });
+    await panel.waitForTimeout(600);
+    const [dl] = await Promise.all([panel.waitForEvent('download', { timeout: 30000 }), panel.click('#exportZip')]);
+    const files = await panel.evaluate(async (b64) => {
+      const z = await JSZip.loadAsync(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
+      const o = {};
+      for (const n of Object.keys(z.files)) {
+        if (z.files[n].dir) continue;
+        const u = await z.files[n].async('uint8array');
+        o[n] = { size: u.length, head: Array.from(u.slice(0, 4)), text: /\.(md|txt)$/.test(n) ? await z.files[n].async('string') : '' };
+      }
+      return o;
+    }, fs.readFileSync(await dl.path()).toString('base64'));
+    const saved = Object.keys(files).filter((k) => k.startsWith('google/'));
+    check('the Google Doc is saved in google/ under the name Google gives it', saved.join() === 'google/Town_Hall_Notes_Dec_10.docx', saved.join());
+    const doc = files['google/Town_Hall_Notes_Dec_10.docx'];
+    check('its bytes are the file Google served', doc && doc.size === DOCX.length && doc.head.join() === '80,75,3,4', JSON.stringify(doc));
+    check('the request to docs.google.com carried the Google sign-in cookie', seen.some((s) => s.host === 'docs' && !s.locked && s.cookie), JSON.stringify(seen));
+    check('a doc Google answers with a sign-in page is tried with the other signed-in accounts', seen.filter((s) => s.locked).map((s) => s.authuser || 'default').join() === 'default,1,2,3', JSON.stringify(seen));
+    const errors = files['errors.txt'] ? files['errors.txt'].text : '';
+    check('that doc is a warning with its link', /Google Doc edited in this chat not saved: Google sent a page instead of the file/.test(errors) && errors.includes(`https://docs.google.com/document/d/${LOCKED}/edit`), errors.slice(0, 400));
+    const readme = Object.entries(files).find(([k]) => k.endsWith('README.md'));
+    check('the README lists both Google files', readme && /## Google files \(2\)/.test(readme[1].text) && readme[1].text.includes('(google/Town_Hall_Notes_Dec_10.docx)'), readme ? '' : 'no README');
+    check('no request went anywhere unmocked', !seen.some((s) => s.host === 'unmocked'), JSON.stringify(seen.filter((s) => s.host === 'unmocked')));
+    check('the result is amber for the one warning', (await panel.$eval('#chatCard', (e) => e.dataset.tone)) === 'warn', await panel.textContent('#status'));
+  } catch (e) { failed++; console.log('HARNESS ERROR', e.message); }
+  finally { await ctx.close(); fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(ext, { recursive: true, force: true }); }
+  console.log(failed ? `\n${failed} failed` : '\nall passed');
+  process.exit(failed ? 1 : 0);
+})();

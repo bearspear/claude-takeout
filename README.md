@@ -425,6 +425,10 @@ See [USAGE.md](USAGE.md) for full CLI documentation, and [docs/WASM_REPLAY_APPRO
 
 ## Changelog
 
+### v1.27.0
+
+- **Google Docs, Sheets and Slides a chat made are saved** - When Claude made or edited a Google Doc, Sheet or Slides file through claude.ai's Google connectors, the export now downloads it from Google, as it is now, into `google/` (.docx, .xlsx, .pptx), using your Google sign-in in Chrome, and the README links it on Google. It uses the same permission as web images, now called **Web images, card pictures and Google files** in Settings. A file Google won't hand over is a warning with its link. Files Claude only found in a search are not saved.
+
 ### v1.26.3
 
 - **Claude Docs documents from December on are whole again** - claude.ai changed how its Docs tool writes a document's sections, and the export saved new documents with every section marked as not written, plus a warning. It reads the new form now, and also follows claude.ai's newer edits: deleting sections or paragraphs and inserting new text, as when Claude rewrites a document's whole body or adds a diagram. Older chats are rebuilt as before.
