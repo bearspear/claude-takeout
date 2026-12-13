@@ -144,6 +144,12 @@ class ExportErrorCollector {
         }
         return 'An image Claude found with image search could not be saved: the site refused it (403) or it is gone (404); nothing in Claude Takeout can fetch it. The link in full_chat.md still points to it.';
 
+      case 'google_file':
+        if (String(details.note || '').startsWith('No permission')) {
+          return 'Claude Takeout may not fetch from other sites, so this Google file was not downloaded. To save Google files, turn on Settings > Web images, card pictures and Google files (Chrome asks once), then export again. Or open it on Google (link in the path) and use File > Download.';
+        }
+        return 'This Google Doc, Sheet or Slides file could not be downloaded from Google with the accounts signed in to Chrome. Sign in to the Google account that has it and export again, or open it (link in the note) and use File > Download. The chat itself is exported.';
+
       case 'published_page':
         return 'A page Claude published on claude.ai (publish_files) could not be saved, or only in part, or its file names were changed to be safe on disk. The chat itself is exported. Open the page on claude.ai (link in the note) while signed in, and export again; a page that was unpublished or deleted can no longer be saved.';
 
@@ -2437,6 +2443,7 @@ async function populateConversationFolder(folder, data, onProgress = null, organ
   // Images from web searches, before the response files that show them.
   const webImages = await saveWebImages(folder, data, errorCollector, onProgress);
   const toolImages = await saveToolImages(folder, data, errorCollector);
+  const googleFiles = await saveGoogleFiles(folder, data, errorCollector, onProgress);
 
   // Generate response files
   const responseFiles = [];
@@ -3202,6 +3209,7 @@ async function populateConversationFolder(folder, data, onProgress = null, organ
     readmeLines.push(`- [${filename}](artefacts/${encodeURIComponent(filename)})`);
   }
   readmeLines.push(...publishedReadmeLines(published));
+  readmeLines.push(...googleReadmeLines(googleFiles));
 
   // Add text attachments section
   if (Object.keys(textAttachments).length > 0) {
@@ -3583,6 +3591,105 @@ async function saveWebImages(folder, data, errorCollector, onProgress = null) {
   };
   await Promise.all(Array.from({ length: Math.min(4, images.length) }, worker));
   return saved;
+}
+
+// ============================================================================
+// Google files: Docs, Sheets and Slides a chat made or edited (googleFilesOf in export-core.js)
+// ============================================================================
+// Downloaded from Google's own export link with the browser's Google sign-in, which Chrome sends because the
+// extension may fetch from other sites (the optional https permission, as for web images). The export link
+// redirects to a one-time address on googleusercontent.com, so redirects are followed. A file is the file as it
+// is now, not as it was in the chat. When Google sends a page instead (the default account has no access), the
+// next signed-in accounts are tried (authuser=1..3). Saved in google/; a failure is a google_file warning.
+const GOOGLE_EXPORTS = {
+  document: { label: 'Google Doc', ext: 'docx', path: (id) => `document/d/${id}/export?format=docx` },
+  spreadsheets: { label: 'Google Sheet', ext: 'xlsx', path: (id) => `spreadsheets/d/${id}/export?format=xlsx` },
+  presentation: { label: 'Google Slides', ext: 'pptx', path: (id) => `presentation/d/${id}/export/pptx` },
+};
+const GOOGLE_FILE_MAX_BYTES = 100 * 1024 * 1024;
+const GOOGLE_FILE_TIMEOUT = 60000;
+const GOOGLE_ACCOUNTS = [null, 1, 2, 3];
+const googleFileLink = (f) => `https://docs.google.com/${f.kind}/d/${f.id}/edit`;
+const googleFileHow = (f) => (f.made && f.edited ? 'made and edited' : f.made ? 'made' : 'edited');
+
+// The file name Google gives a download (Content-Disposition), without its extension; '' if none.
+function googleDownloadName(header) {
+  const h = String(header || '');
+  let name = '';
+  const star = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(h);
+  if (star) { try { name = decodeURIComponent(star[1].trim()); } catch (e) { name = ''; } }
+  if (!name) { const plain = /filename\s*=\s*"([^"]*)"/i.exec(h) || /filename\s*=\s*([^;]+)/i.exec(h); name = plain ? plain[1].trim() : ''; }
+  return name.replace(/\.(docx|xlsx|pptx)$/i, '');
+}
+
+async function fetchGoogleExport(f, account) {
+  const base = `https://docs.google.com/${GOOGLE_EXPORTS[f.kind].path(f.id)}`;
+  const url = account === null ? base : `${base}${base.includes('?') ? '&' : '?'}authuser=${account}`;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), GOOGLE_FILE_TIMEOUT) : null;
+  try {
+    const res = await fetch(url, { credentials: 'include', redirect: 'follow', cache: 'no-store', signal: controller ? controller.signal : undefined });
+    if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { final: true });
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.length > GOOGLE_FILE_MAX_BYTES) throw Object.assign(new Error(`larger than ${GOOGLE_FILE_MAX_BYTES / 1024 / 1024} MB`), { final: true });
+    // docx, xlsx and pptx are ZIP files: anything else is a page (sign-in, no access, an error).
+    if (!(bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b)) throw new Error('Google sent a page instead of the file (no access with the Google accounts signed in to Chrome, or the file is gone)');
+    const get = (h) => (res.headers && res.headers.get ? res.headers.get(h) : null);
+    return { bytes, name: googleDownloadName(get('content-disposition')) };
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw Object.assign(new Error('Google took too long'), { final: true });
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+// Returns [{ kind, id, title, made, edited, link, path }]: path is 'google/<name>.<ext>', or null when not saved.
+async function saveGoogleFiles(folder, data, errorCollector, onProgress = null) {
+  const files = googleFilesOf(data);
+  if (!files.length) return [];
+  const allowed = await webImagesAllowed();
+  const taken = new Set();
+  const out = [];
+  for (const [i, f] of files.entries()) {
+    const kind = GOOGLE_EXPORTS[f.kind];
+    const link = googleFileLink(f);
+    const shown = f.title || `${kind.label} ${f.id.slice(0, 8)}`;
+    const entry = { ...f, link, path: null };
+    out.push(entry);
+    if (!allowed) {
+      errorCollector.addWarning('google_file', shown, `${kind.label} ${googleFileHow(f)} in this chat not saved: Claude Takeout may not fetch from other sites.`, { path: link, note: 'No permission to fetch from other sites' });
+      continue;
+    }
+    if (onProgress) onProgress(15, 100, `Saving Google files: ${i + 1} of ${files.length}`);
+    let got = null, error = null;
+    for (const account of GOOGLE_ACCOUNTS) {
+      try { got = await fetchGoogleExport(f, account); break; } catch (e) { error = e; if (e && e.final) break; }
+    }
+    if (!got) {
+      errorCollector.addWarning('google_file', shown, `${kind.label} ${googleFileHow(f)} in this chat not saved: ${error ? error.message : 'unknown error'}`, { path: link, note: `Open it on Google: ${link}` });
+      continue;
+    }
+    const base = safeFileTitle(got.name) || safeFileTitle(f.title) || `Google_${f.id.slice(0, 8)}`;
+    let name = `${base}.${kind.ext}`;
+    for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${base}_${n}.${kind.ext}`;
+    taken.add(name.toLowerCase());
+    folder.file(`google/${name}`, got.bytes);
+    entry.path = `google/${name}`;
+  }
+  return out;
+}
+
+function googleReadmeLines(entries) {
+  if (!entries || !entries.length) return [];
+  const lines = ['', '---', '', `## Google files (${entries.length})`, ''];
+  for (const e of entries) {
+    const kind = GOOGLE_EXPORTS[e.kind];
+    const open = `[open on Google](${mdUrl(e.link)})`;
+    if (e.path) lines.push(`- [${mdLinkText(e.path.slice('google/'.length))}](${encodePath(e.path)}) - ${kind.label} ${googleFileHow(e)} in this chat, as it was at the export · ${open}`);
+    else lines.push(`- **${escapeMarkdown(e.title || `${kind.label} ${e.id.slice(0, 8)}`)}** - ${kind.label} ${googleFileHow(e)} in this chat, not saved (see errors.txt) · ${open}`);
+  }
+  return lines;
 }
 
 // claude.ai's display tools: product cards (carousel, featured), a comparison table, and multiple-choice
@@ -7064,6 +7171,7 @@ const WARNING_NOUNS = {
   chat: ['chat could not be exported', 'chats could not be exported'],
   viewer: ['viewer could not be built', 'viewer problems'],
   web_image: ['web image not saved', 'web images not saved'],
+  google_file: ['Google file not saved', 'Google files not saved'],
   tool_image: ['image Claude looked at not saved', 'images Claude looked at not saved'],
   presented_file: ['file Claude made could not be downloaded', 'files Claude made could not be downloaded'],
   delivered_file: ['file Claude made could not be downloaded', 'files Claude made could not be downloaded'],
@@ -7360,7 +7468,7 @@ onExport('exportJson', () => exportSingle('JSON', (data) => ({
 onExport('exportZip', async () => {
   if (!conversationData) return;
   // Chrome asks for the web-image permission only during a click, so before anything is awaited.
-  const webAsk = webImagesOf(conversationData).length ? requestWebImages() : null;
+  const webAsk = webImagesOf(conversationData).length || googleFilesOf(conversationData).length ? requestWebImages() : null;
   if (webAsk) await webAsk;
 
   showProgress(0, 100, 'Initializing...');

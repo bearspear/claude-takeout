@@ -209,6 +209,8 @@ Unzip and you'll see something like this:
 │   ├── booklet_v2.html             ⎬ Per-turn snapshots — see "Per-turn artifact versions" below
 │   └── booklet_v3.html             ⎭
 │
+├── google/                         Google Docs, Sheets and Slides the chat made or edited (.docx, .xlsx, .pptx), as they are now
+│
 ├── attachments/
 │   ├── p01_pasted_notes.txt        Files you pasted into a prompt (prefix = prompt number)
 │   └── p02_research.txt
@@ -311,6 +313,7 @@ Each entry includes:
 | `str_replace_failed` | A `str_replace` edit couldn't be applied to an artifact during reconstruction (the `old_str` didn't appear or appeared multiple times). | Usually mirrors what happened in Claude's actual sandbox — no action needed unless `original.json` shows the tool succeeded but the warning fired anyway. |
 | `artifact_basename_collision` | Exports before v1.22.1: two distinct artifact paths produced files with the same basename. The second was renamed to avoid overwriting. Now the note `name_changed`. | Inspect both source paths to confirm they were intentionally distinct files. |
 | `tool_image` | A picture Claude looked at in the chat (a photo it opened, a page it rendered) could not be downloaded from claude.ai. | Export again later; the picture still shows in the chat on claude.ai. |
+| `google_file` | A Google Doc, Sheet or Slides file the chat made or edited was not saved in `google/`: Claude Takeout may not fetch from other sites, or Google sent a sign-in or error page for every Google account signed in to Chrome. | Without the permission: turn on Settings > Web images, card pictures and Google files, then export again. Otherwise sign in to the account that has it, or open it (the link in the note) and use File > Download. |
 | `web_image` | An image Claude found with image search was not saved: Claude Takeout may not fetch images from other sites, or the site refused it (403) or no longer has it (404). | Without the permission: turn on Settings > Save web images and artifact card pictures (Chrome asks once), then export again. A site's refusal can't be fixed from here. The links in `full_chat.md` still point to the images. |
 | `doc_diagram` | A Claude Docs document has diagrams, which claude.ai draws only on the document's page, and for some of them the chat has neither a screenshot Claude took (shown in the exported document in place of the caption since v1.22.1) nor a self-contained HTML copy of the document. | Ask Claude in the chat to export the document as a self-contained HTML file, then export the chat again; the copy is saved in `artefacts/` and linked from the document. Or open the live document from the link in the note. |
 | `claude_doc_unreplayed` | Claude edited a Claude Docs document in a way the export can't rebuild from the chat. | The exported `.md` and `.html` hold what could be rebuilt. Open the live document from the link in the note for the current version. |
@@ -603,7 +606,7 @@ Click the gear icon to open the Settings screen; the Back arrow returns to where
 |---|---|
 | **File names** | `title`, `title_date`, or `date_title`. Applies to single-chat Markdown, Markdown + files and JSON downloads. ZIPs and bulk exports keep their own names. |
 | **Thinking blocks** | Whether to include Claude's `<thinking>` content in the Markdown exports and in a ZIP's `full_chat.md` and `integrated_chat.md`. The `responses/*.full.md` files always include it. |
-| **Web images and card pictures** | Lets Claude Takeout fetch images from other sites (web-search images, artifact card pictures). Chrome asks once, during a ZIP export. |
+| **Web images, card pictures and Google files** | Lets Claude Takeout fetch from other sites: web-search images, artifact card pictures, and the Google Docs, Sheets and Slides a chat made or edited. Those come from `docs.google.com` with your Google sign-in in Chrome; nothing else is sent there. Chrome asks once, during a ZIP export. |
 | **Open as sidebar** | Use Chrome's side panel instead of the popup, so the export UI stays open while you browse conversations. |
 | **Show keyboard shortcuts** | Show keyboard shortcut hints next to buttons. |
 
