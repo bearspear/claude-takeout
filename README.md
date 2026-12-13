@@ -428,6 +428,8 @@ See [USAGE.md](USAGE.md) for full CLI documentation, and [docs/WASM_REPLAY_APPRO
 ### v1.26.3
 
 - **Claude Docs documents from December on are whole again** - claude.ai changed how its Docs tool writes a document's sections, and the export saved new documents with every section marked as not written, plus a warning. It reads the new form now, and also follows claude.ai's newer edits: deleting sections or paragraphs and inserting new text, as when Claude rewrites a document's whole body or adds a diagram. Older chats are rebuilt as before.
+- **No script warning for a draft printed to a PDF** - When the command that last changed an HTML draft also made a file Claude then sent (a PDF printed from it, say), the draft is now a quiet note, as drafts beside their delivered files already were, rather than a warning to run `replay_bash.py`.
+- **Pasted files get an extension, and CSV shows as a table** - Text pasted into a prompt that claude.ai named without an extension is saved as `.csv` when it reads as CSV, else by its type or as `.txt`, so it opens in the right app. In the viewer, a CSV or TSV file opens as a table, with a **Text** button for the file as written.
 
 ### v1.26.2
 

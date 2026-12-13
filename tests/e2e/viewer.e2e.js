@@ -247,7 +247,8 @@ function uploadsChat() {
     { file_uuid: 'f-odt', file_name: 'minutes.odt', success: true },
     { file_uuid: 'f-lost', file_name: 'lost.csv', success: true },
   ];
-  m.attachments = [{ file_name: 'pasted.txt', extracted_content: 'line one\nline two <b>literal</b>' }];
+  m.attachments = [{ file_name: 'pasted.txt', extracted_content: 'line one\nline two <b>literal</b>' },
+    { file_name: 'Motions', file_type: 'text/plain', extracted_content: 'Date,Motion\n2026-09-01,"Approve, as amended"\n2026-10-06,<img src=x onerror="window.__hit=1">\n' }];
   return {
     conversation: c,
     ctx: {
@@ -900,8 +901,8 @@ async function unzipMegaZip(out) {
     const chip = (p, name) => p.page.locator(`.chip:has(b:text-is(${JSON.stringify(name)}))`);
     const dialog = p => p.page.locator('[role="dialog"]');
     const hashBefore = await atHash(pop);
-    check('popup: five uploads and one attachment are chips', (await pop.page.locator('#chat .chips .chip').count()) === 6);
-    check('popup: chips are buttons', (await pop.page.locator('#chat .chips button.chip').count()) === 6);
+    check('popup: five uploads and two attachments are chips', (await pop.page.locator('#chat .chips .chip').count()) === 7);
+    check('popup: chips are buttons', (await pop.page.locator('#chat .chips button.chip').count()) === 7);
     check('popup: no dialog before a click', (await dialog(pop).count()) === 0);
 
     await chip(pop, 'photo.png').click();
@@ -933,6 +934,20 @@ async function unzipMegaZip(out) {
     check('popup: text has no Open file', (await dialog(pop).locator('a').count()) === 0);
     await dialog(pop).locator('.close').click();
     check('popup: the close button closes it', (await dialog(pop).count()) === 0);
+
+    // Pasted text claude.ai named without an extension that reads as CSV: a .csv chip, shown as a table.
+    check('popup: an unnamed-type attachment that reads as CSV is a .csv chip', (await chip(pop, 'Motions.csv').locator('small').textContent()) === 'CSV · 4 lines');
+    await chip(pop, 'Motions.csv').click();
+    await dialog(pop).waitFor();
+    check('popup: CSV shows as a table', (await dialog(pop).locator('.csv-table thead th').allTextContents()).join('|') === 'Date|Motion'
+      && (await dialog(pop).locator('.csv-table tbody tr').count()) === 2
+      && (await dialog(pop).locator('.csv-table tbody td').nth(1).textContent()) === 'Approve, as amended');
+    check('popup: a CSV cell is text, never markup', (await dialog(pop).locator('.csv-table img').count()) === 0 && !(await pop.page.evaluate(() => !!window.__hit)));
+    check('popup: the CSV text is hidden behind a Text button', !(await dialog(pop).locator('pre').isVisible()));
+    await dialog(pop).locator('.view-toggle').click();
+    check('popup: Text shows the file as written', (await dialog(pop).locator('pre').isVisible()) && !(await dialog(pop).locator('.csv-table').isVisible())
+      && (await dialog(pop).locator('.view-toggle').textContent()) === 'Table');
+    await dialog(pop).locator('.close').click();
 
     await chip(pop, 'pasted.txt').click();
     await dialog(pop).waitFor();

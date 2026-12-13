@@ -818,7 +818,30 @@ function popupContent(item) {
     const code = el('pre', 'file-code');
     code.textContent = item.text;
     colorWhenSeen(code, languageOfFile(name));
-    return { nodes: [code] };
+    const rows = csvRows(name, item.text);
+    if (!rows) return { nodes: [code] };
+    // A table first, the text one click away.
+    const box = el('div', 'csv-table');
+    const table = document.createElement('table');
+    const head = document.createElement('thead');
+    const body = document.createElement('tbody');
+    const line = (cells, tag) => { const tr = document.createElement('tr'); for (const c of cells) tr.append(el(tag, '', c)); return tr; };
+    head.append(line(rows[0], 'th'));
+    for (const r of rows.slice(1)) body.append(line(r, 'td'));
+    table.append(head, body);
+    box.append(table);
+    code.hidden = true;
+    const toggle = el('button', 'copy view-toggle');
+    toggle.type = 'button';
+    const show = (asTable) => {
+      box.hidden = !asTable;
+      code.hidden = asTable;
+      toggle.replaceChildren(el('span', '', asTable ? 'Text' : 'Table'));
+      toggle.title = asTable ? 'Show the file as text' : 'Show the file as a table';
+    };
+    toggle.addEventListener('click', () => show(box.hidden));
+    show(true);
+    return { nodes: [box, code], tools: [toggle] };
   }
   if (!item.href) return { nodes: [el('div', 'file-missing', 'This file is not in this export.')] };
   if (POPUP_IMAGE.test(name)) {
@@ -865,7 +888,7 @@ function popupKeys(e) {
 
 function openPopup(item, trigger) {
   closePopup();
-  const { nodes, link, part, zoom } = popupContent(item);
+  const { nodes, link, part, zoom, tools } = popupContent(item);
   const pop = el('div', 'pop');
   pop.setAttribute('role', 'dialog');
   pop.setAttribute('aria-modal', 'true');
@@ -878,7 +901,7 @@ function openPopup(item, trigger) {
   close.addEventListener('click', closePopup);
   const head = el('div', 'pop-head');
   const title = el('b', 'pop-title', item.name || 'Untitled');
-  head.append(title, ...(typeof item.text === 'string' ? fileTextTools(item.name || 'Untitled', item.text) : []), ...(link ? [link] : []), close);
+  head.append(title, ...(tools || []), ...(typeof item.text === 'string' ? fileTextTools(item.name || 'Untitled', item.text) : []), ...(link ? [link] : []), close);
   const body = el('div', 'pop-body');
   body.append(...nodes);
   pop.append(head, body);
@@ -896,8 +919,9 @@ function openPopup(item, trigger) {
     const text = loaded && Object.prototype.hasOwnProperty.call(loaded, item.key) ? loaded[item.key] : null;
     if (typeof text === 'string') item.text = text;
     if (popup !== mine) return;
-    body.replaceChildren(...(typeof text === 'string' ? popupContent(item).nodes : partMissing(item)));
-    if (typeof text === 'string') title.after(...fileTextTools(item.name || 'Untitled', text));
+    const fresh = typeof text === 'string' ? popupContent(item) : null;
+    body.replaceChildren(...(fresh ? fresh.nodes : partMissing(item)));
+    if (fresh) title.after(...(fresh.tools || []), ...fileTextTools(item.name || 'Untitled', text));
   });
 }
 

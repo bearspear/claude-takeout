@@ -1062,6 +1062,39 @@ function claudeDocsAction(name) {
   return m ? m[1] : null;
 }
 
+// Whether pasted text reads as CSV: two or more records (lines, a quoted field may span lines) with the
+// same number of fields, at least two, among the first 20.
+function looksLikeCsv(text) {
+  const records = [];
+  let fields = 1, quoted = false, any = false;
+  for (let i = 0; i < text.length && records.length < 20; i++) {
+    const c = text[i];
+    if (quoted) { if (c === '"') { if (text[i + 1] === '"') i++; else quoted = false; } continue; }
+    if (c === '"') { quoted = true; any = true; } else if (c === ',') { fields++; any = true; } else if (c === '\n') {
+      if (any) records.push(fields);
+      fields = 1; any = false;
+    } else if (c !== '\r' && !/\s/.test(c)) any = true;
+  }
+  if (any && records.length < 20 && !quoted) records.push(fields);
+  return records.length >= 2 && records[0] >= 2 && records.every((n) => n === records[0]);
+}
+
+// The extension for pasted text whose name has none (attachmentName): from its type, else .csv when it reads as CSV, else .txt.
+const ATTACHMENT_TYPE_EXT = { 'text/markdown': 'md', 'text/csv': 'csv', 'text/tab-separated-values': 'tsv', 'text/html': 'html', 'application/json': 'json', 'text/xml': 'xml', 'application/xml': 'xml' };
+function attachmentExtension(fileType, content) {
+  const type = String(fileType || '').toLowerCase().split(';')[0].trim();
+  if (Object.prototype.hasOwnProperty.call(ATTACHMENT_TYPE_EXT, type)) return ATTACHMENT_TYPE_EXT[type];
+  return looksLikeCsv(String(content || '')) ? 'csv' : 'txt';
+}
+
+// A pasted attachment's name with an extension: claude.ai's file_name as given when it has one, else with
+// attachmentExtension's. '' when it has no name (the export numbers those, the viewer calls them pasted text).
+function attachmentName(att) {
+  const name = String((att && att.file_name) || '').normalize('NFC');
+  if (!name || /\.[A-Za-z0-9]{1,8}$/.test(name)) return name;
+  return `${name}.${attachmentExtension(att.file_type, att.extracted_content)}`;
+}
+
 // The JSON value at the start of text, which may go on with plain words after it. null if none.
 function leadingJson(text) {
   const t = String(text || '').trimStart();
@@ -3399,7 +3432,7 @@ if (typeof module !== 'undefined' && module.exports) {
     escapeHtmlText, formatTimestamp, mdLinkText, startedWithArtifact, openedArtifactLine, encodePath, artifactCount, storeVersionList, storeNoIdKey, storeVersionSame, artifactRowVersions, storeRecordRow,
     sortArtifactRows, artifactRowNotes, artifactSource, artifactUrl, artifactLocal, artifactVersionLinks, ARTIFACT_THUMB_PERMISSION_STATUS, artifactsChangedLine,
     artifactThumbsLine, ARTIFACTS_UNLISTED_HEADING, ARTIFACTS_NO_LIST, splitListedRows, artifactsIndexMd, artifactsIndexHtml,
-    fixMojibake, isTextFile, zipSafeName, viewerUploadKey, claudeDocsAction, isPublishTool, isArtifactTool, isArtifactPublish, artifactPublishReply, publishedReply, base58ToUuid, uuidToBase58, artifactsFromList, publishedPagesOf, artifactLinksOf, publishedSegment, versionAsOf, claudeDocKey, renderClaudeDoc, getMessageChain, failedToolUseIds, bashFailed, isBashTool, heredocPath, heredocBody, heredocMatches, HEREDOC_RE, heredocFiles, normalizeSandboxPath, commandCwds, resolveSandboxPath, resolveTouch, normalizedKeys, stripHeredocTabs, READ_FILE_TOOLS, isUnderFolder, literalCommands, sedSubstitution, applySedSubstitutions, literalSteps, pyStringLiteral, pythonSwapScript, applyPythonReplace, literalSwapCommand, commandTouches, looseCommands, writeFreeTouches, safeFileTitle, claudeDocCreated, docCompanions, docCompanionNote, docWidgetShots, docWidgetCode, docWidgetEmbeds, docDiagramPictures,
+    fixMojibake, isTextFile, zipSafeName, looksLikeCsv, attachmentExtension, attachmentName, viewerUploadKey, claudeDocsAction, isPublishTool, isArtifactTool, isArtifactPublish, artifactPublishReply, publishedReply, base58ToUuid, uuidToBase58, artifactsFromList, publishedPagesOf, artifactLinksOf, publishedSegment, versionAsOf, claudeDocKey, renderClaudeDoc, getMessageChain, failedToolUseIds, bashFailed, isBashTool, heredocPath, heredocBody, heredocMatches, HEREDOC_RE, heredocFiles, normalizeSandboxPath, commandCwds, resolveSandboxPath, resolveTouch, normalizedKeys, stripHeredocTabs, READ_FILE_TOOLS, isUnderFolder, literalCommands, sedSubstitution, applySedSubstitutions, literalSteps, pyStringLiteral, pythonSwapScript, applyPythonReplace, literalSwapCommand, commandTouches, looseCommands, writeFreeTouches, safeFileTitle, claudeDocCreated, docCompanions, docCompanionNote, docWidgetShots, docWidgetCode, docWidgetEmbeds, docDiagramPictures,
     WIDGET_CSS, isWidgetTool, widgetKey, widgetFile, webImagesOf, isImageResultTool, webImageKey, WEB_IMAGE_TYPES, webImageName, toolImagesOf, toolImageName,
     extractArtifacts, extractUploadedFiles, extractPresentedFiles, extractDeliveredFiles, extractAttachedFiles, getModelName, buildViewerDeliveries, viewerProject, chatHealth, KNOWN_BLOCK_TYPES, viewerFlags, warningsFromReport, OPENABLE_EXTENSIONS, openableName,
     publishedStart, isPublishedText, publishedNeedsRuntime, DESIGN_CANVAS_PATH, previewRank, PREVIEW_ITEM_MAX, PREVIEW_TOTAL_MAX, PREVIEW_IMAGE_TYPES, previewKind, CLAUDE_DOCS_TYPE, isClaudeDocsArtifact, isSharedArtifact, artifactForeign,
