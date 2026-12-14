@@ -385,7 +385,7 @@ function projectOf(c) {
   await dk.goto('file://' + file + '#projects');
   await dk.waitForSelector('#lists-screen a.project-card');
   const colors = await dk.$eval('#lists-screen a.project-card', a => ({ fg: getComputedStyle(a.querySelector('.name')).color, bg: getComputedStyle(a).backgroundColor, page: getComputedStyle(document.body).backgroundColor }));
-  check('dark: the card text differs from its background', colors.fg !== colors.bg && colors.bg !== 'rgba(0, 0, 0, 0)' && colors.page === 'rgb(38, 38, 36)', JSON.stringify(colors));
+  check('dark: the card text differs from its background', colors.fg !== colors.bg && colors.bg !== 'rgba(0, 0, 0, 0)' && colors.page === 'rgb(21, 21, 21)', JSON.stringify(colors));
   await dark.close();
 
   check('no page error or script run', errors.length === 0, errors.join(' | '));

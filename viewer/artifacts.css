@@ -1,21 +1,21 @@
 :root {
-  --bg: #fff; --side: #f5f4ed; --ink: #29261b; --soft: #3d3d3a; --mute: #73726c; --faint: #a3a198;
-  --line: #e8e6dc; --line-strong: #dedcd1; --card: #fff; --tile: #e8e6dc;
-  --acc: #c96442; --err: #b53333; --hover: rgba(61, 57, 41, .06); --active: #e8e6dc;
-  --pill: #eceae4; --pic: #f0eee8; --page-line: #e5e3dd; --tile-bg: #f5f4ef; --tile-ink: #8a887f;
+  --bg: #fff; --side: #f8f8f8; --ink: #1a1a1a; --soft: #3d3d3d; --mute: #666; --faint: #a3a3a3;
+  --line: #e6e6e6; --line-strong: #d6d6d6; --card: #fff; --tile: #ebebeb;
+  --acc: #c96442; --err: #b53333; --hover: rgba(0, 0, 0, .05); --active: #ebebeb;
+  --pill: #ededed; --pic: #f3f3f3; --page-line: #e3e3e3; --tile-bg: #f5f5f5; --tile-ink: #888;
   --docs-bg: #e3ecfb; --docs-ink: #2f6bd6; --design-bg: #ece5fb; --design-ink: #7650d8;
   --page-bg: #e0eff2; --page-ink: #2b6f80; --code-bg: #e2f1e5; --code-ink: #2f7a45;
-  --serif: Charter, "Bitstream Charter", "Sitka Text", Cambria, Georgia, "Times New Roman", serif;
-  --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --serif: "anthropic-serif", "Anthropic Serif", Charter, "Bitstream Charter", "Sitka Text", Georgia, Cambria, "Times New Roman", serif;
+  --sans: "anthropic-sans", "Anthropic Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: "anthropic-mono", "Anthropic Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #262624; --side: #1f1e1d; --ink: #ece9e0; --soft: #c2c0b6; --mute: #9c9a92; --faint: #76746d;
-    --line: #3a3936; --line-strong: #4a4945; --card: #30302e; --tile: #3e3e3a;
-    --acc: #d97757; --err: #e5806f; --hover: rgba(236, 233, 224, .06); --active: #141413;
-    --pill: #3a3936; --pic: #262624; --page-line: #4a4945; --tile-bg: #353532; --tile-ink: #a3a198;
+    --bg: #151515; --side: #0f0f0f; --ink: #efefef; --soft: #c2c2c2; --mute: #9a9a9a; --faint: #6e6e6e;
+    --line: #2c2c2c; --line-strong: #3a3a3a; --card: #202020; --tile: #2e2e2e;
+    --acc: #d97757; --err: #e5806f; --hover: rgba(255, 255, 255, .06); --active: #262626;
+    --pill: #2c2c2c; --pic: #151515; --page-line: #3a3a3a; --tile-bg: #252525; --tile-ink: #9a9a9a;
     --docs-bg: #233350; --docs-ink: #8fb4f5; --design-bg: #34284f; --design-ink: #b9a2f2;
     --page-bg: #1f3a40; --page-ink: #8ccbd9; --code-bg: #223a2a; --code-ink: #8fd3a3;
     color-scheme: dark;
