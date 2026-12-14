@@ -1385,6 +1385,48 @@ test('a Claude Docs find-and-replace edit is replayed, in both implementations',
   }
 });
 
+test('a find-and-replace across formatting is replayed as claude.ai reads the text, in both implementations', () => {
+  const t = docTools();
+  const mdEdit = (id, text, markdown) => ({ type: 'tool_use', id, name: 'mcp__Claude_Docs__update', input: { ref: { object: 'node', id: 'node-1' }, engine: 'prose', container: { kind: 'project', id: 'proj' },
+    payload: { ops: [{ op: 'replace', target: { kind: 'find', text }, with: { markdown } }] } } });
+  const base = [t.batch, t.batchResult, t.update('u1', 'sess.10', '## Alpha\n\nThe *Book of Enoch* tells it; see [R. H. Charles](https://example.org/rhc) on **the watchers and their fall** here.'), t.result('u1', '{}')];
+  const data = turns(base, [
+    mdEdit('f1', 'Book of Enoch tells', '*1 Enoch* tells'), t.result('f1', '{}'),
+    mdEdit('f2', 'see R. H. Charles', 'see R. H. Charles'), t.result('f2', '{}'),
+    mdEdit('f3', 'and their fall here', 'and their fall, here'), t.result('f3', '{}'),
+  ]);
+  const md = plain(artifacts(data))['Lorber_Notes.md'];
+  // Replaced text takes the replacement's formatting (a link written over goes); the rest keeps its own.
+  assert.ok(md.includes('The *1 Enoch* tells it; see R. H. Charles on **the watchers** and their fall, here.'), md);
+  assert.deepStrictEqual(docWarnings(data), []);
+  assert.deepStrictEqual(pythonArtifacts(data)['Lorber_Notes.md'], md);
+  // Text written as it stands in the Markdown is still found there first.
+  const rawHit = turns(base, [mdEdit('f1', '*Book of Enoch*', '*1 Enoch*'), t.result('f1', '{}')]);
+  assert.ok(plain(artifacts(rawHit))['Lorber_Notes.md'].includes('The *1 Enoch* tells it'));
+  assert.deepStrictEqual(pythonArtifacts(rawHit), plain(artifacts(rawHit)));
+  // A link cut in two keeps its address on what is left of it.
+  const cut = turns(base, [mdEdit('f1', 'see R. H.', 'see Robert H.'), t.result('f1', '{}')]);
+  assert.ok(plain(artifacts(cut))['Lorber_Notes.md'].includes('see Robert H. [Charles](https://example.org/rhc) on'), plain(artifacts(cut))['Lorber_Notes.md']);
+  assert.deepStrictEqual(pythonArtifacts(cut), plain(artifacts(cut)));
+});
+
+test("a Claude Docs diagram's code edits are not text edits: no warning, and the code file follows them", () => {
+  const t = docTools();
+  const widgetUpdate = (id, payload) => ({ type: 'tool_use', id, name: 'mcp__Claude_Docs__update', input: { ref: { object: 'node', id: 'w-node' }, engine: 'widget', container: { kind: 'project', id: 'proj' }, payload } });
+  const data = turns([t.batch, t.batchResult, t.update('u1', 'sess.10', '## Alpha\n\nalpha text'), t.result('u1', '{}')],
+    [widgetUpdate('w1', { kind: 'draft-edit', edits: [{ quote: { exact: 'null' }, replacement: '"drawn"' }] }), t.result('w1', '{}'),
+      widgetUpdate('w2', { kind: 'publish' }), t.result('w2', '{}')]);
+  assert.deepStrictEqual(docWarnings(data), []);
+  assert.deepStrictEqual(pythonArtifacts(data), plain(artifacts(data)));
+  const core = require('../export-core.js');
+  const withCode = turns([{ type: 'tool_use', id: 'c0', name: 'mcp__Claude_Docs__update', input: { ref: { object: 'node', id: 'w-node' }, engine: 'widget', container: { kind: 'project', id: 'proj' }, payload: { code: 'export default () => null' } } }, t.result('c0', '{}')],
+    [widgetUpdate('w1', { kind: 'draft-edit', edits: [{ quote: { exact: 'null' }, replacement: '"drawn"' }] }), t.result('w1', '{}')]);
+  assert.strictEqual(core.docWidgetCode(withCode).get('w-node'), 'export default () => "drawn"');
+  const missing = turns([{ type: 'tool_use', id: 'c0', name: 'mcp__Claude_Docs__update', input: { ref: { object: 'node', id: 'w-node' }, engine: 'widget', container: { kind: 'project', id: 'proj' }, payload: { code: 'a a' } } }, t.result('c0', '{}')],
+    [widgetUpdate('w1', { kind: 'draft-edit', edits: [{ quote: { exact: 'a' }, replacement: 'b' }] }), t.result('w1', '{}')]);
+  assert.strictEqual(core.docWidgetCode(missing).get('w-node'), 'a a', 'a quote found twice changes nothing');
+});
+
 test('a section filled with chips expands them, in both implementations', () => {
   const t = docTools();
   const data = turns([t.batch, t.batchResult, t.update('u1', 'sess.10', 'Owner <?claude block me?>, due <?claude block due?>.', { blocks: { me: { type: 'mention', user: 'me' }, due: { type: 'date', value: '2026-10-06' } } }), t.result('u1', '{}')]);

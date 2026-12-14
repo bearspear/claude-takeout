@@ -1219,10 +1219,11 @@ function renderCard(block, chat) {
   label.append(el('b', '', file.name || 'Untitled'), el('small', '', [fileKindLabel(file), version && version.label, ...page].filter(Boolean).join(' · ')));
   card.append(tile, label);
   card.title = file.name || '';
-  if (file.flag) {
-    const soft = file.flag === 'draft' || file.flag === 'helper';
-    card.append(el('span', soft ? 'flag soft' : 'flag', file.flag === 'draft' ? 'Draft' : file.flag === 'helper' ? 'Helper script' : 'May not match'));
-    card.title = `${file.name || ''}\n${flagNote(file)}`;
+  const flag = flagAt(file, block.version);
+  if (flag) {
+    const soft = flag === 'draft' || flag === 'helper';
+    card.append(el('span', soft ? 'flag soft' : 'flag', flag === 'draft' ? 'Draft' : flag === 'helper' ? 'Helper script' : 'May not match'));
+    card.title = `${file.name || ''}\n${flagNoteAt(file, block.version)}`;
   }
   return card;
 }
@@ -1925,7 +1926,8 @@ function renderPanelBody(chat, file, version, shape) {
   releasePanelPicture();
   const typed = typedArtifactHash(file);
   const flagged = () => {
-    if (file.flag) body.prepend(el('div', file.flag === 'draft' || file.flag === 'helper' ? 'file-note' : 'file-note flag-note', flagNote(file)));
+    const at = file.versions.indexOf(version);
+    if (flagAt(file, at)) body.prepend(el('div', file.flag === 'draft' || file.flag === 'helper' ? 'file-note' : 'file-note flag-note', flagNoteAt(file, at)));
     if (file.published && file.published.needsRuntime && !typed) body.prepend(el('div', 'file-note', 'This page uses claude.ai to run, so the preview here may not work. Open it on claude.ai.'));
     if (file.published && version.same) body.prepend(el('div', 'file-note', 'Same as published: claude.ai published this file as Claude wrote it.'));
     if (file.google) {

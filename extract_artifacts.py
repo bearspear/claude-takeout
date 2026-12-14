@@ -1335,23 +1335,159 @@ def render_doc_block(b) -> str:
     return f"*(A {b['type']} block isn't included in this export.)*"
 
 
-def doc_find_all(d: dict, text: str) -> list:
-    """docFindAll in export-core.js: [(order, at, section)] in reading order."""
+def doc_find_all(d: dict, text: str, plain: bool = False) -> list:
+    """docFindAll in export-core.js: [(order, hit, section)] in reading order; hit is a dict with at and
+    end, and for a plain-text match open_start, open_end and clean."""
     hits = []
 
     def walk(source, name, order, depth):
         spans = list(DOC_PLACEHOLDER_RE.finditer(source))
-        i = source.find(text)
-        while i != -1:
-            if not any(i < s.end() and i + len(text) > s.start() for s in spans):
-                hits.append((order + [i], i, name))
-            i = source.find(text, i + len(text))
+        if plain:
+            p = doc_plain_text(source)
+            i = p["text"].find(text)
+            while i != -1:
+                at, end = p["starts"][i], p["ends"][i + len(text) - 1]
+                hits.append((order + [at], {"at": at, "end": end, "open_start": p["open_at"](at), "open_end": p["open_at"](end),
+                                            "clean": not p["marked"](at, end)}, name))
+                i = p["text"].find(text, i + len(text))
+        else:
+            i = source.find(text)
+            while i != -1:
+                if not any(i < s.end() and i + len(text) > s.start() for s in spans):
+                    hits.append((order + [i], {"at": i, "end": i + len(text)}, name))
+                i = source.find(text, i + len(text))
         for s in spans:
             child = s.group(1) if name is None else f"{name}/{s.group(1)}"
             if child in d["contents"] and depth < 8:
                 walk(d["contents"][child], child, order + [s.start()], depth + 1)
     walk(d["markdown"], None, [], 0)
     return sorted(hits, key=lambda h: h[0])
+
+
+_DOC_PLAIN_PLACEHOLDER_RE = re.compile(r"<\?claude block [A-Za-z0-9_]+\?>|!\[[^\]\n]*\]\([^)\n]*\)")
+_DOC_PLAIN_LINK_RE = re.compile(r"\[([^\]\n]*)\]\([^)\n]*\)")
+_DOC_PLAIN_PUNCT = set("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+
+
+def _doc_word(c) -> bool:
+    return bool(c) and (c.isalpha() or c.isdigit() or unicodedata.category(c) in ("Nd", "Nl", "No"))
+
+
+def doc_plain_text(source: str) -> dict:
+    """docPlainText in export-core.js."""
+    chars, starts, ends, marks = [], [], [], []
+    open_ = []
+    code = False
+    link_end, link_len = -1, 0
+
+    def push(ch, s, e):
+        chars.append(ch)
+        starts.append(s)
+        ends.append(e)
+
+    def mark(at):
+        marks.append((at, list(open_)))
+
+    i = 0
+    n = len(source)
+    while i < n:
+        c = source[i]
+        if code:
+            if c == "`":
+                open_ = [m for m in open_ if m[0] != "`"]
+                code = False
+                mark(i)
+            else:
+                push(c, i, i + 1)
+            i += 1
+            continue
+        if i == link_end:
+            open_ = [m for m in open_ if m[0] != "["]
+            mark(i)
+            i += link_len
+            link_end = -1
+            continue
+        ph = _DOC_PLAIN_PLACEHOLDER_RE.match(source, i)
+        if ph:
+            push("\u0000", i, ph.end())
+            i = ph.end()
+            continue
+        if c == "\\" and i + 1 < n and source[i + 1] in _DOC_PLAIN_PUNCT:
+            push(source[i + 1], i, i + 2)
+            i += 2
+            continue
+        if c == "`":
+            open_.append(("`", "`"))
+            code = True
+            mark(i)
+            i += 1
+            continue
+        link = _DOC_PLAIN_LINK_RE.match(source, i) if link_end == -1 and c == "[" else None
+        if link:
+            link_end = i + 1 + len(link.group(1))
+            link_len = len(link.group(0)) - 1 - len(link.group(1))
+            open_.append(("[", source[link_end:link_end + link_len]))
+            mark(i)
+            i += 1
+            continue
+        if c in "*_":
+            run = 1
+            while i + run < n and source[i + run] == c:
+                run += 1
+            prev = source[i - 1] if i > 0 else ""
+            nxt = source[i + run] if i + run < n else ""
+            spaced = (not prev or prev.isspace()) and (not nxt or nxt.isspace())
+            if spaced or (c == "_" and _doc_word(prev) and _doc_word(nxt)):
+                for k in range(run):
+                    push(c, i + k, i + k + 1)
+                i += run
+                continue
+            tok = c + c if run >= 2 else c
+            names = [m[0] for m in open_]
+            if tok in names:
+                del open_[len(names) - 1 - names[::-1].index(tok)]
+            else:
+                open_.append((tok, tok))
+            mark(i)
+            i += len(tok)
+            continue
+        if c == "\n" and i + 1 < n and source[i + 1] == "\n" and open_:
+            open_ = []
+            mark(i)
+        push(c, i, i + 1)
+        i += 1
+
+    def open_at(pos):
+        last = []
+        for at, state in marks:
+            if at < pos:
+                last = state
+            else:
+                break
+        return list(last)
+
+    return {"text": "".join(chars), "starts": starts, "ends": ends, "open_at": open_at,
+            "marked": lambda a, b: any(a <= at < b for at, _ in marks)}
+
+
+def doc_swap(source: str, hit: dict, content: str) -> str:
+    """docSwap in export-core.js."""
+    if "open_start" not in hit or hit["clean"]:
+        return source[:hit["at"]] + content + source[hit["end"]:]
+    before, after = source[:hit["at"]], source[hit["end"]:]
+    for opener, closer in reversed(hit["open_start"]):
+        if before.endswith(opener):
+            before = before[:-len(opener)]
+            continue
+        ws = before[len(before.rstrip()):]
+        before = before[:len(before) - len(ws)] + closer + ws
+    for opener, closer in reversed(hit["open_end"]):
+        if after.startswith(closer):
+            after = after[len(closer):]
+            continue
+        ws = after[:len(after) - len(after.lstrip())]
+        after = ws + opener + after[len(ws):]
+    return before + content + after
 
 
 def doc_reply_part(ack, op: int):
@@ -1596,14 +1732,15 @@ def apply_doc_ops(d: dict, ops, ack=None) -> tuple:
             n = nth if isinstance(nth, int) and not isinstance(nth, bool) and nth > 0 else 1
             hits = doc_find_all(d, text)
             if len(hits) < n:
+                hits = doc_find_all(d, text, True)
+            if len(hits) < n:
                 unreplayed = True
                 continue
-            _, at, section = hits[n - 1]
+            _, hit, section = hits[n - 1]
             if section is None:
-                d["markdown"] = d["markdown"][:at] + content + d["markdown"][at + len(text):]
+                d["markdown"] = doc_swap(d["markdown"], hit, content)
             else:
-                c = d["contents"][section]
-                d["contents"][section] = c[:at] + content + c[at + len(text):]
+                d["contents"][section] = doc_swap(d["contents"][section], hit, content)
             changed = True
         elif kind == "delete" and target.get("kind") == "blocks" and ids and all(isinstance(i, str) for i in ids):
             if not doc_delete_blocks(d, ids):
@@ -1901,6 +2038,8 @@ def extract_artifacts(data: dict, warnings: list[Warning], names: Optional[dict]
                         anchor = parent.get("anchor") if isinstance(parent.get("anchor"), dict) else {}
                         d["comments"].append({"anchor": str(anchor.get("text") or ""), "body": value["body"]})
                         set_content(key, render_claude_doc(d), d["filename"])
+                    elif d and action == "update" and inp.get("engine") == "widget":
+                        pass  # a diagram's code; the text shows the diagram by its caption
                     elif d and action == "update":
                         changed, unreplayed = apply_doc_ops(d, payload.get("ops"), leading_json(result_text(results_by_id.get(block.get("id")))))
                         if changed:

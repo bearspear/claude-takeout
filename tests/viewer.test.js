@@ -1545,6 +1545,37 @@ test('buildViewerChat marks flagged files', () => {
   assert.deepStrictEqual(Object.values(chat.files).map(f => [f.name, f.flag || null]), [['page.html', 'script'], ['ok.md', null]]);
 });
 
+test('an edit that could not be rebuilt flags only the versions from it on', () => {
+  const { viewerFlagFrom } = require('../export-core.js');
+  const { flagAt, flagNoteAt } = require('../viewer/viewer-logic.js');
+  const use = (id, name, input) => ({ type: 'tool_use', id, name, input });
+  const turn = (h, a, parent, content) => [
+    { uuid: h, parent_message_uuid: parent, sender: 'human', created_at: '2026-01-01T00:00:00Z', content: [{ type: 'text', text: 'go' }] },
+    { uuid: a, parent_message_uuid: h, sender: 'assistant', created_at: '2026-01-01T00:00:01Z', content }];
+  const data = { uuid: 'c', name: 'c', current_leaf_message_uuid: 'a3', chat_messages: [
+    ...turn('h1', 'a1', null, [use('1', 'create_file', { path: '/home/claude/notes.md', file_text: 'one' })]),
+    ...turn('h2', 'a2', 'a1', [use('2', 'str_replace', { path: '/home/claude/notes.md', old_str: 'one', new_str: 'two' })]),
+    ...turn('h3', 'a3', 'a2', [use('3', 'str_replace', { path: '/home/claude/notes.md', old_str: 'missing', new_str: 'x' }),
+      use('4', 'str_replace', { path: '/home/claude/notes.md', old_str: 'two', new_str: 'three' })]),
+  ] };
+  const warnings = [];
+  popup.fn('extractArtifacts')(data, { addWarning: (type, filename, error, details) => warnings.push({ type, filename, details }), addError() {}, addNote() {} });
+  assert.deepStrictEqual(warnings.map(w => [w.type, w.filename, w.details.messageUuid]), [['str_replace_failed', 'notes.md', 'a3']]);
+  const flagFrom = viewerFlagFrom(warnings);
+  assert.deepStrictEqual(flagFrom, { 'notes.md': 'a3' });
+  const chat = buildViewerChat(data, ctxFor(data, { flags: { 'notes.md': 'edit' }, flagFrom }));
+  const file = Object.values(chat.files).find(f => f.name === 'notes.md');
+  assert.strictEqual(file.versions.length, 3);
+  assert.strictEqual(file.flagFrom, 2);
+  assert.deepStrictEqual([0, 1, 2].map(i => flagAt(file, i)), ['', '', 'edit']);
+  assert.match(flagNoteAt(file, 2), /Versions before v3 match the chat\.$/);
+  // Without the message (an older export's errors.txt) every version stays flagged.
+  assert.deepStrictEqual(viewerFlagFrom([{ type: 'str_replace_failed', filename: 'notes.md' }]), {});
+  const old = buildViewerChat(data, ctxFor(data, { flags: { 'notes.md': 'edit' } }));
+  const oldFile = Object.values(old.files).find(f => f.name === 'notes.md');
+  assert.deepStrictEqual([0, 1, 2].map(i => flagAt(oldFile, i)), ['edit', 'edit', 'edit']);
+});
+
 test('fileSearchSources lists newest file versions and uploads once, with inline text or a part, and skips pasted text', () => {
   const chat = {
     id: 'c',

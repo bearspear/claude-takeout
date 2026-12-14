@@ -428,6 +428,8 @@ See [USAGE.md](USAGE.md) for full CLI documentation, and [docs/WASM_REPLAY_APPRO
 ### v1.27.1
 
 - **The viewer looks like claude.ai today** - `viewer.html` follows claude.ai's current look: a white page (near black in dark mode) with neutral greys, Claude's replies in a 15px serif with claude.ai's line spacing, paragraph and heading gaps, list indents, blue links, plain inline code, full-width tables, and claude.ai's prompt bubbles and column width. It uses claude.ai's own fonts when they are installed on the computer, and otherwise Charter or Georgia. Archives made before keep the look they were made with.
+- **Fewer Claude Docs warnings** - When Claude corrected text in a Claude Doc with find-and-replace across bold, italics or a link, the export now makes the same change; it used to look for the text with its formatting marks and warn. Edits to a diagram's code no longer warn either, since the document shows the diagram by its caption.
+- **May not match only where it applies** - When an edit couldn't be rebuilt, the viewer now shows **May not match** only on the versions made from that edit on. Earlier versions match the chat and carry no badge.
 
 ### v1.27.0
 

@@ -334,7 +334,7 @@ Each entry includes:
 
 A file Claude presented or delivered under its own name after its last change needs no entry at all: that download is its final state, and it replaces the rebuilt file and its last `_vN`.
 
-In `viewer.html`, a file with an `artifact_opaque_mutation`, `str_replace_failed` or `claude_doc_unreplayed` warning carries a **May not match** badge on its card and in the Files list, and the file panel explains why. A draft or helper-script note shows a softer **Draft** or **Helper script** badge. Older exports get the warning badges when their viewer is rebuilt with `node tools/build_viewer.js <folder> --force`, which reads them from `errors.txt`; it doesn't read notes.
+In `viewer.html`, a file with an `artifact_opaque_mutation`, `str_replace_failed` or `claude_doc_unreplayed` warning carries a **May not match** badge on its card and in the Files list, and the file panel explains why. For an edit that couldn't be replayed, versions made before that edit match the chat and carry no badge. A draft or helper-script note shows a softer **Draft** or **Helper script** badge. Older exports get the warning badges when their viewer is rebuilt with `node tools/build_viewer.js <folder> --force`, which reads them from `errors.txt`; it doesn't read notes.
 
 ### Published pages
 
