@@ -5419,12 +5419,14 @@ function createDiskFolder(root) {
   };
   const write = async (path, content, options) => {
     const parts = path.split('/').filter(Boolean);
+    // Decoded before the file exists, so content that won't decode leaves no empty file behind.
+    const data = bytes(content, options);
     const dir = await dirFor(parts.slice(0, -1));
     const handle = await dir.getFileHandle(parts[parts.length - 1], { create: true });
     // createWritable writes a temporary file, so a failure leaves nothing half written.
     const writable = await handle.createWritable();
     try {
-      await writable.write(bytes(content, options));
+      await writable.write(data);
       await writable.close();
     } catch (err) {
       await writable.abort().catch(() => {});

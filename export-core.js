@@ -3439,6 +3439,19 @@ function sessionImageType(base64) {
   return '';
 }
 
+// The image's base64 as standard, padded base64, or null when it would not decode: claude.ai has sent a few
+// session images that atob and JSZip refuse (a refused one would fail a whole ZIP). Whitespace is dropped
+// and URL-safe base64 is converted; anything else outside the alphabet, padding before the end or a length
+// that leaves one character over counts as damaged.
+function sessionImageBase64(data) {
+  let s = String(data).replace(/\s+/g, '');
+  if (/[-_]/.test(s) && !/[+/]/.test(s)) s = s.replace(/-/g, '+').replace(/_/g, '/');
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(s)) return null;
+  const body = s.replace(/=+$/, '');
+  if (body.length % 4 === 1) return null;
+  return body + '='.repeat((4 - (body.length % 4)) % 4);
+}
+
 // Copies of the events with each base64 image replaced by a reference to images/<n>.<ext> (or a reason it was not saved).
 function sessionImages(events) {
   const images = [];
@@ -3447,7 +3460,8 @@ function sessionImages(events) {
     if (!block || block.type !== 'image') return block;
     const src = block.source;
     if (!src || src.type !== 'base64' || typeof src.data !== 'string') { skipped++; return { type: 'image', missing: 'not saved (no image data)' }; }
-    const data = src.data;
+    const data = sessionImageBase64(src.data);
+    if (data === null) { skipped++; return { type: 'image', missing: 'not saved (image data is damaged)' }; }
     const size = Math.floor(data.length * 3 / 4) - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0);
     if (size > SESSION_IMAGE_MAX) { skipped++; return { type: 'image', missing: 'not saved (over 5 MB)' }; }
     const ext = sessionImageType(data);
@@ -3602,6 +3616,6 @@ if (typeof module !== 'undefined' && module.exports) {
     extractArtifacts, extractUploadedFiles, extractPresentedFiles, extractDeliveredFiles, extractAttachedFiles, getModelName, buildViewerDeliveries, viewerProject, chatHealth, KNOWN_BLOCK_TYPES, viewerFlags, viewerFlagFrom, warningsFromReport, OPENABLE_EXTENSIONS, openableName,
     publishedStart, isPublishedText, publishedNeedsRuntime, DESIGN_CANVAS_PATH, previewRank, PREVIEW_ITEM_MAX, PREVIEW_TOTAL_MAX, PREVIEW_IMAGE_TYPES, previewKind, CLAUDE_DOCS_TYPE, isClaudeDocsArtifact, isSharedArtifact, artifactForeign,
     artifactFileKind, artifactStartKind, artifactView,
-    sessionShortId, promptKind, sessionImages, sessionTranscriptMd, sessionReadmeMd,
+    sessionShortId, promptKind, sessionImages, sessionImageBase64, sessionTranscriptMd, sessionReadmeMd,
   };
 }

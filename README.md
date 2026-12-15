@@ -425,6 +425,10 @@ See [USAGE.md](USAGE.md) for full CLI documentation, and [docs/WASM_REPLAY_APPRO
 
 ## Changelog
 
+### v1.27.2
+
+- **Damaged session pictures no longer break an export** - claude.ai sent a few pictures in Claude Code sessions whose data doesn't decode. A ZIP export with one of them failed as a whole, and a folder export left an empty image file listed only in `write-errors.txt`. Such a picture is now left out, the transcript says "image not saved (image data is damaged)", and the session's warning counts it. A folder export never leaves an empty file when a file's data doesn't decode.
+
 ### v1.27.1
 
 - **The viewer looks like claude.ai today** - `viewer.html` follows claude.ai's current look: a white page (near black in dark mode) with neutral greys, Claude's replies in a 15px serif with claude.ai's line spacing, paragraph and heading gaps, list indents, blue links, plain inline code, full-width tables, and claude.ai's prompt bubbles and column width. It uses claude.ai's own fonts when they are installed on the computer, and otherwise Charter or Georgia. Archives made before keep the look they were made with.

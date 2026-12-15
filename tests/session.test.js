@@ -168,6 +168,22 @@ test('sessionImages leaves out an image over 5 MB', () => {
   assert.match(r.events[0].message.content[0].missing, /5 MB/);
 });
 
+test('sessionImages leaves out an image whose base64 is damaged, and keeps URL-safe base64', () => {
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xfb, 0xff, 0xfe, 0x3e]);
+  const good = pngBytes.toString('base64');
+  const damaged = [good + 'A', good.slice(0, 12) + '[masked]' + good.slice(12), good + '=' + good, good.slice(0, 12) + '*' + good.slice(13)];
+  const r = C.sessionImages([user(damaged.map(img))]);
+  assert.strictEqual(r.images.length, 0);
+  assert.strictEqual(r.skipped, damaged.length);
+  for (const b of r.events[0].message.content) assert.match(b.missing, /damaged/);
+  const urlSafe = good.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const wrapped = good.slice(0, 8) + '\n' + good.slice(8);
+  const ok = C.sessionImages([user([img(urlSafe), img(wrapped)])]);
+  assert.deepStrictEqual(ok.images.map((i) => i.name), ['1.png', '2.png']);
+  for (const i of ok.images) assert.deepStrictEqual(Buffer.from(i.base64, 'base64'), pngBytes);
+  assert.ok(ok.images.every((i) => /^[A-Za-z0-9+/]*={0,2}$/.test(i.base64) && i.base64.length % 4 === 0));
+});
+
 test('promptKind labels compaction, commands and output', () => {
   assert.strictEqual(C.promptKind('This session is being continued from a previous conversation that ran out'), 'compaction');
   assert.strictEqual(C.promptKind('<command-name>/clear</command-name>'), 'command');
