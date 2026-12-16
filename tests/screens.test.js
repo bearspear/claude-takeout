@@ -1880,6 +1880,23 @@ test('runSessionStep builds each session for the viewer, images by relative path
   assert.ok(!JSON.stringify(v).includes(PNG_B64), 'no image data for the viewer');
 });
 
+test('runSessionStep leaves out a damaged session image, warns, and the ZIP still builds', async () => {
+  const { sandbox } = exportPopup();
+  const JSZip = require('../jszip.min.js');
+  const zip = new JSZip();
+  const events = sessionEventsFixture();
+  events[0].message.content.push({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG_B64.slice(0, 8) + '[masked]' + PNG_B64.slice(8) } });
+  sandbox.__args = { sessions: [coworkSession()], fetchPage: async () => JSON.parse(JSON.stringify(onePage(events)[0])) };
+  sandbox.__root = zip;
+  const out = JSON.parse(JSON.stringify(await vm.runInContext('runSessionStep(__root, __args)', sandbox)));
+  assert.match(out.warnings.join('\n'), /1 image not saved/);
+  const names = Object.keys(zip.files).filter((n) => n.includes('/images/') && !zip.files[n].dir);
+  assert.deepStrictEqual(names.map((n) => n.split('/').pop()), ['1.png']);
+  const built = await JSZip.loadAsync(await zip.generateAsync({ type: 'nodebuffer' }));
+  const transcript = await built.file(Object.keys(built.files).find((n) => n.endsWith('/transcript.md'))).async('string');
+  assert.match(transcript, /\[image not saved \(image data is damaged\)\]/);
+});
+
 test('runSessionStep skips the sessions past the ZIP budget with one warning', async () => {
   const { sandbox } = exportPopup();
   const written = {};

@@ -2299,6 +2299,21 @@ test('the disk folder writes what the export writes, in order per path, and repo
   assert.deepStrictEqual(plain(failed.map((f) => f.path)), ['bad:name.txt']);
 });
 
+test('the disk folder leaves no empty file when base64 does not decode', async () => {
+  const popup = exportPopup();
+  const root = new FakeDir('run');
+  popup.sandbox.__root = root;
+  const failed = await vm.runInContext(`(async () => {
+    const f = createDiskFolder(__root);
+    f.file('images/bad.png', 'iVBO[masked]', { base64: true });
+    f.file('images/good.gif', 'R0lGOA==', { base64: true });
+    return f.flush();
+  })()`, popup.sandbox);
+  const files = root.flat();
+  assert.deepStrictEqual(Object.keys(files), ['images/good.gif']);
+  assert.deepStrictEqual(plain(failed.map((f) => f.path)), ['images/bad.png']);
+});
+
 test('Export All into a folder writes the same files as the mega-ZIP, in a new folder named like it', async () => {
   const list = [listed('a', '2026-01-01T00:00:00Z'), listed('b', '2026-01-02T00:00:00Z')];
   const chats = { a: chatFor('a', '2026-01-01T00:00:00Z'), b: chatFor('b', '2026-01-02T00:00:00Z') };
