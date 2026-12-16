@@ -1137,6 +1137,56 @@ function extractWebSources(data) {
 
 // Fetch project metadata and documents list from API
 // Returns { files, docsJson, projectJson, failures, metadataError }
+// A GET of a claude.ai API address. The panel asks claude.ai itself first. In some browsers that request doesn't
+// carry the tab's sign-in (cookies kept from extension pages, or a window with its own cookies), and claude.ai
+// answers 404 for a file that opens fine in the tab. So a 401, 403, 404 or a network error is asked again through
+// the claude.ai tab (content.js apiGet), where the chat itself was loaded. The route that works is kept: after one
+// request the tab saved, the tab is asked first; after one the panel got itself, the tab is never asked, so a file
+// that is really gone costs no second round. apiTabId is the export's tab; without one only the panel asks.
+let apiTabId = null;
+const apiRoute = { direct: false, tab: false };
+const API_RETRY_STATUS = [401, 403, 404];
+
+// The tab's answer as a Response, or null when the tab can't be asked or sent no usable answer.
+async function claudeFetchInTab(url) {
+  if (apiTabId == null) return null;
+  let reply;
+  try { reply = await sendToTab(apiTabId, { action: 'apiGet', url }); } catch (e) { return null; }
+  if (!reply || reply.connectionError || reply.error || typeof reply.status !== 'number') return null;
+  if (!reply.ok) return new Response(null, { status: reply.status });
+  if (typeof reply.base64 !== 'string') return null;
+  let bytes;
+  try {
+    const binary = atob(reply.base64);
+    bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  } catch (e) { return null; }
+  const type = String(reply.contentType || '');
+  return new Response(new Blob([bytes], { type: type.split(';')[0].trim() }), { status: 200, headers: type ? { 'content-type': type } : {} });
+}
+
+async function claudeFetch(url, init = { credentials: 'include' }) {
+  if (apiRoute.tab) {
+    const viaTab = await claudeFetchInTab(url);
+    if (viaTab) return viaTab;
+  }
+  let response = null, failure = null;
+  try { response = await fetch(url, init); } catch (e) { failure = e; }
+  if (response && response.ok) {
+    apiRoute.direct = true;
+    return response;
+  }
+  if (!apiRoute.direct && !apiRoute.tab && (failure || API_RETRY_STATUS.includes(response.status))) {
+    const viaTab = await claudeFetchInTab(url);
+    if (viaTab && viaTab.ok) {
+      apiRoute.tab = true;
+      return viaTab;
+    }
+  }
+  if (failure) throw failure;
+  return response;
+}
+
 // Ensure data.project.name is populated. The page-side fetch intercepted by
 // injected.js often returns only project_uuid (no nested project.name), so for
 // project conversations we resolve the name from the projects endpoint and
@@ -1147,7 +1197,7 @@ async function ensureProjectName(data, organizationId) {
   if (!projectUuid || !organizationId) return data;
   try {
     const url = `https://claude.ai/api/organizations/${organizationId}/projects/${projectUuid}`;
-    const response = await fetch(url, { credentials: 'include' });
+    const response = await claudeFetch(url);
     if (response.ok) {
       const json = await response.json();
       if (json?.name) {
@@ -1173,7 +1223,7 @@ async function fetchProjectDocs(data, organizationId) {
   try {
     // Fetch project metadata
     const projectUrl = `https://claude.ai/api/organizations/${organizationId}/projects/${projectUuid}`;
-    const projectResponse = await fetch(projectUrl, { credentials: 'include' });
+    const projectResponse = await claudeFetch(projectUrl);
     if (projectResponse.ok) {
       projectJson = await projectResponse.json();
       console.log('Fetched project metadata');
@@ -1201,7 +1251,7 @@ async function fetchProjectDocs(data, organizationId) {
   try {
     // Fetch list of project docs
     const listUrl = `https://claude.ai/api/organizations/${organizationId}/projects/${projectUuid}/docs`;
-    const listResponse = await fetch(listUrl, { credentials: 'include' });
+    const listResponse = await claudeFetch(listUrl);
     if (!listResponse.ok) {
       console.log('Failed to fetch project docs list:', listResponse.status);
       failures.push({
@@ -1240,7 +1290,7 @@ async function fetchProjectDocs(data, organizationId) {
 
         for (const url of contentUrls) {
           try {
-            const response = await fetch(url, { credentials: 'include' });
+            const response = await claudeFetch(url);
             if (response.ok) {
               const contentType = response.headers.get('content-type') || '';
               if (contentType.includes('application/json')) {
@@ -1298,7 +1348,7 @@ async function fetchProjectDocs(data, organizationId) {
 async function fetchProjectFileList(projectUuid, organizationId) {
   const url = `https://claude.ai/api/organizations/${organizationId}/projects/${projectUuid}/files`;
   try {
-    const response = await fetch(url, { credentials: 'include' });
+    const response = await claudeFetch(url);
     if (!response.ok) {
       return {
         files: [],
@@ -1542,7 +1592,7 @@ async function fetchUploadedFile(url, fileUuid = null, orgId = null, conversatio
   let lastStatus = null;
   for (const tryUrl of urlsToTry) {
     try {
-      const response = await fetch(tryUrl, {
+      const response = await claudeFetch(tryUrl, {
         credentials: 'include',
         headers: { 'Accept': '*/*' }
       });
@@ -3504,7 +3554,7 @@ async function saveToolImages(folder, data, errorCollector) {
   const images = toolImagesOf(data);
   const got = new Array(images.length);
   const fetchOne = async (img) => {
-    const res = await fetch(`https://claude.ai${img.url}`, { credentials: 'include', headers: { Accept: 'image/*' } });
+    const res = await claudeFetch(`https://claude.ai${img.url}`, { credentials: 'include', headers: { Accept: 'image/*' } });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const type = String((res.headers && res.headers.get && res.headers.get('content-type')) || '').split(';')[0].trim().toLowerCase();
     const blob = await res.blob();
@@ -5194,6 +5244,7 @@ async function loadConversationForExport({ withTab = false } = {}) {
   const chatId = getChatIdFromUrl(tab?.url || '');
   if (!chatId) throw new Error('No conversation selected.');
 
+  apiTabId = tab.id;
   const result = await sendToTab(tab.id, { action: 'fetchConversation', conversationId: chatId, orgId });
   if (!result.data?.chat_messages) {
     throw new Error(`Could not load the latest copy: ${result.error || result.connectionError || 'no data returned'}`);
@@ -5568,6 +5619,7 @@ async function bulkExportZip(options = {}) {
     if (changesOnly && !since) notes.push(`There is no earlier export from this browser, so every ${withChats ? 'chat' : 'session'} is exported.`);
     // The first call injects content.js if the tab needs it; the rest message it directly.
     const fetchPublished = tabPublishedFetcher(tab.id);
+    apiTabId = tab.id;
     // claude.ai's artifacts, listed before the chats so a changes run knows whether any changed. A failed list
     // only leaves the artifacts out (listError: its code); the chats export as usual.
     const withArtifacts = options && typeof options.withArtifacts === 'boolean' ? options.withArtifacts : settings.exportAllArtifacts !== false;

@@ -425,6 +425,10 @@ See [USAGE.md](USAGE.md) for full CLI documentation, and [docs/WASM_REPLAY_APPRO
 
 ## Changelog
 
+### v1.27.3
+
+- **Files that open on claude.ai no longer fail with HTTP 404** - In some browsers the panel's own requests to claude.ai don't carry your sign-in, although the claude.ai tab is signed in. An export then listed uploads, project documents, project files and the project's details as HTTP 404 in `errors.txt`, while the same links opened fine in the browser. When claude.ai refuses such a request, the extension now asks again through the claude.ai tab, where the chat itself is loaded, and keeps using the tab for the rest of the export. A file over 32 MB can't take that route and still fails in such a browser.
+
 ### v1.27.2
 
 - **Damaged session pictures no longer break an export** - claude.ai sent a few pictures in Claude Code sessions whose data doesn't decode. A ZIP export with one of them failed as a whole, and a folder export left an empty image file listed only in `write-errors.txt`. Such a picture is now left out, the transcript says "image not saved (image data is damaged)", and the session's warning counts it. A folder export never leaves an empty file when a file's data doesn't decode.

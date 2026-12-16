@@ -535,8 +535,53 @@
     })();
   }
 
+  // One GET of a claude.ai API address, made here in the tab, for the panel. The panel's own requests don't
+  // carry the tab's sign-in in every browser (claude.ai then answers 404), so it asks again through the tab.
+  // Only https://claude.ai/api/ is fetched. An OK reply carries the bytes as base64, up to API_GET_CAP (Chrome's
+  // messages stop near 64 MiB); any other reply only its status.
+  const API_GET_CAP = 32 * 1024 * 1024;
+  function apiGetUrl(url) {
+    if (typeof url !== 'string') return null;
+    let u;
+    try { u = new URL(url); } catch (e) { return null; }
+    return u.origin === 'https://claude.ai' && u.pathname.indexOf('/api/') === 0 && !u.username && !u.password ? u.href : null;
+  }
+  async function apiGet(request) {
+    const url = apiGetUrl(request.url);
+    if (!url) return { error: 'bad address' };
+    let response;
+    try {
+      response = await fetch(url, { credentials: 'include', headers: { 'Accept': '*/*' } });
+    } catch (e) {
+      return { error: 'network' };
+    }
+    if (!response.ok) return { ok: false, status: response.status };
+    try {
+      const blob = await response.blob();
+      if (blob.size > API_GET_CAP) return { error: 'too large', status: response.status };
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('read'));
+        reader.readAsDataURL(blob);
+      });
+      return {
+        ok: true, status: response.status,
+        contentType: (response.headers && response.headers.get && response.headers.get('content-type')) || blob.type || '',
+        base64: dataUrl.slice(dataUrl.indexOf(',') + 1),
+      };
+    } catch (e) {
+      return { error: 'bad response' };
+    }
+  }
+
   // Listen for messages from popup
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+
+    if (request.action === 'apiGet') {
+      apiGet(request).then(sendResponse, () => sendResponse({ error: 'network' }));
+      return true;
+    }
 
     if (request.action === 'getOrgId') {
       chrome.storage.local.get(['orgId'], (result) => {

@@ -7070,3 +7070,79 @@ test('a chat with no Google files fetches nothing from Google and has no Google 
   assert.deepStrictEqual(calls, []);
   assert.ok(!/Google files/.test(docText(written, 'README.md')));
 });
+
+// ---- claude.ai requests the panel can't make itself go through the tab (v1.27.3) ----
+// The panel's own fetch answers 404 for everything; the tab (content.js apiGet) has the project and the upload.
+function tabRoutePopup({ tab, panel = async () => ({ ok: false, status: 404 }) } = {}) {
+  const asked = { panel: [], tab: [] };
+  const popup = loadPopup({ fetch: async (url, opts) => { asked.panel.push(url); return panel(url, opts); } });
+  Object.assign(popup.sandbox, { Response, Blob });
+  popup.sandbox.chrome.tabs.sendMessage = (tabId, msg, cb) => {
+    if (msg.action !== 'apiGet') return cb({});
+    asked.tab.push(msg.url);
+    cb(tab(msg.url));
+  };
+  vm.runInContext('apiTabId = 7', popup.sandbox);
+  return { popup, asked };
+}
+const b64 = (text) => Buffer.from(text).toString('base64');
+const tabJson = (value) => ({ ok: true, status: 200, contentType: 'application/json', base64: b64(JSON.stringify(value)) });
+
+test('a claude.ai request the panel gets a 404 for is asked again through the tab, and then the tab first', async () => {
+  const { popup, asked } = tabRoutePopup({
+    tab: (url) => {
+      if (/\/projects\/P$/.test(url)) return tabJson({ name: 'Torque', docs_count: 1, files_count: 0 });
+      if (/\/projects\/P\/docs$/.test(url)) return tabJson([{ uuid: 'd1', file_name: 'Brief.md', content: 'be kind' }]);
+      if (/\/projects\/P\/files$/.test(url)) return tabJson([]);
+      if (/wiggle\/download-file/.test(url)) return { ok: true, status: 200, contentType: 'text/markdown; charset=utf-8', base64: b64('# Datasets — é') };
+      return { ok: false, status: 404 };
+    },
+  });
+  const data = Object.assign(oneMessage([{ type: 'text', text: 'hi' }]), { uuid: 'c1', name: 'n', project_uuid: 'P' });
+  data.chat_messages.unshift({ uuid: 'h', parent_message_uuid: null, sender: 'human', content: [{ type: 'text', text: 'see file' }],
+    files_v2: [{ success: true, file_uuid: 'up1', file_name: 'Datasets.md', file_kind: 'blob', path: '/mnt/user-data/uploads/Datasets.md' }] });
+  data.chat_messages[1].parent_message_uuid = 'h';
+  const { written, chat } = await runFolder(popup, data);
+  assert.strictEqual(chat.project.name, 'Torque');
+  assert.ok('project/project.json' in written && 'project/Brief.md' in written);
+  const upload = Object.keys(written).find((k) => /^uploads\/p01_Datasets\.md$/.test(k));
+  assert.ok(upload, Object.keys(written).join(' '));
+  const saved = written[upload].content || written[upload];
+  assert.strictEqual(Buffer.from(await saved.arrayBuffer()).toString('utf8'), '# Datasets — é');
+  assert.ok(!('errors.txt' in written), 'nothing failed');
+  // Only the first request went to the panel's own fetch: after the tab saved it, the tab is asked first.
+  assert.strictEqual(asked.panel.length, 1);
+  assert.ok(asked.tab.length >= 4);
+});
+
+test('the tab is not asked once the panel got a claude.ai request itself, or when there is no tab', async () => {
+  const data = () => Object.assign(oneMessage([{ type: 'text', text: 'hi' }]), { uuid: 'c1', name: 'n', project_uuid: 'P' });
+  const routes = projectResponses();
+  const { popup, asked } = tabRoutePopup({
+    tab: () => ({ ok: false, status: 404 }),
+    panel: async (url) => { for (const [re, answer] of routes) if (re.test(url)) return answer(url); return { ok: false, status: 404 }; },
+  });
+  const { written } = await runFolder(popup, data());
+  assert.ok('project/project.json' in written);
+  assert.deepStrictEqual(asked.tab, [], 'the project file that is gone costs no second round');
+  assert.match(docText(written, 'errors.txt'), /Paper\.pdf/);
+
+  const none = tabRoutePopup({ tab: () => { throw new Error('no tab to ask'); } });
+  vm.runInContext('apiTabId = null', none.popup.sandbox);
+  const out = await runFolder(none.popup, data());
+  assert.match(docText(out.written, 'errors.txt'), /HTTP 404/);
+});
+
+test('a tab that fails too leaves the panel\'s own answer, and an unusable tab reply is not used', async () => {
+  for (const reply of [{ ok: false, status: 404 }, { error: 'too large', status: 200 }, { connectionError: 'gone' }, { ok: true, status: 200 }, { ok: true, status: 200, base64: '%%%' }]) {
+    const { popup, asked } = tabRoutePopup({ tab: () => reply });
+    popup.sandbox.__u = 'https://claude.ai/api/organizations/o/projects/P';
+    const res = await vm.runInContext('claudeFetch(__u)', popup.sandbox);
+    assert.strictEqual(res.status, 404, JSON.stringify(reply));
+    assert.strictEqual(asked.tab.length >= 1, true);
+    assert.strictEqual(vm.runInContext('apiRoute.tab', popup.sandbox), false);
+  }
+  const thrown = tabRoutePopup({ tab: () => ({ ok: false, status: 404 }), panel: async () => { throw new TypeError('Failed to fetch'); } });
+  thrown.popup.sandbox.__u = 'https://claude.ai/api/x';
+  await assert.rejects(vm.runInContext('claudeFetch(__u)', thrown.popup.sandbox), /Failed to fetch/);
+});
