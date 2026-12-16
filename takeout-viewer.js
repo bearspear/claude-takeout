@@ -764,6 +764,23 @@
     const files = addCards(source, messages, blockOf, data.current_leaf_message_uuid, c);
     const flags = c.flags && typeof c.flags === 'object' ? c.flags : {};
     for (const f of Object.values(files)) if (f && Object.prototype.hasOwnProperty.call(flags, f.name)) f.flag = String(flags[f.name]);
+    // A flag from an edit that couldn't be rebuilt starts at the version that edit went into: earlier
+    // versions are exact and show no flag (flagFrom: that version's index).
+    const flagFrom = c.flagFrom && typeof c.flagFrom === 'object' ? c.flagFrom : {};
+    let chainPos = null;
+    for (const f of Object.values(files)) {
+      if (!f || !f.flag || !Object.prototype.hasOwnProperty.call(flagFrom, f.name)) continue;
+      if (!chainPos) {
+        try { chainPos = new Map(core('getMessageChain')(data).filter(Boolean).map((m, i) => [m.uuid, i])); } catch (e) { chainPos = new Map(); }
+      }
+      if (!chainPos.has(flagFrom[f.name])) continue;
+      const entry = Object.values(c.artifactIndex || {}).find((e) => e && e.filename === f.name);
+      const made = entry && Array.isArray(entry.messages) ? entry.messages : null;
+      if (!made || made.length !== f.versions.length) continue;
+      const at = chainPos.get(flagFrom[f.name]);
+      const first = made.findIndex((id) => chainPos.has(id) && chainPos.get(id) >= at);
+      f.flagFrom = first === -1 ? f.versions.length - 1 : first;
+    }
 
     const chat = {
       id: data.uuid, title: data.name || '', model: c.model || data.model || '',

@@ -53,7 +53,8 @@ class ExportErrorCollector {
       details: {
         uuid: details.uuid || null,
         path: details.path || null,
-        note: details.note || null
+        note: details.note || null,
+        ...(details.messageUuid ? { messageUuid: details.messageUuid } : {})
       },
       recovery: this._getRecoveryHint(type, details)
     });
@@ -3330,6 +3331,7 @@ async function populateConversationFolder(folder, data, onProgress = null, organ
       widgetKey,
       published,
       flags: viewerFlags(errorCollector.warnings, errorCollector.notes),
+      flagFrom: viewerFlagFrom(errorCollector.warnings),
       project: viewerProject(data, projectFiles, projectFileMapping, projectFilesPath, projectUploads, projectInstructions, CTViewer.TEXT_EMBED_LIMIT, projectMetadataJson)
     });
   } catch (err) {

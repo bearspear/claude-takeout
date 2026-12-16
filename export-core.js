@@ -116,6 +116,20 @@ function viewerFlags(warnings, notes = []) {
   return flags;
 }
 
+// For a file flagged 'edit' or 'doc': the message whose edit couldn't be rebuilt, the earliest one when
+// there are several. Versions made before it are exact, so the viewer flags only that version and later.
+function viewerFlagFrom(warnings) {
+  const from = {};
+  for (const w of warnings || []) {
+    if (!w || !w.filename || (w.type !== 'str_replace_failed' && w.type !== 'claude_doc_unreplayed')) continue;
+    const id = w.details && typeof w.details.messageUuid === 'string' ? w.details.messageUuid : null;
+    if (!id) { from[w.filename] = null; continue; }  // a warning without its message flags every version
+    if (!Object.prototype.hasOwnProperty.call(from, w.filename)) from[w.filename] = id;
+  }
+  for (const k of Object.keys(from)) if (from[k] === null) delete from[k];
+  return from;
+}
+
 // The warnings in an errors.txt (generateErrorReport's format), for archives exported before the viewer
 // carried them: [{ type, filename }].
 function warningsFromReport(text) {
@@ -1679,6 +1693,16 @@ function docWidgetCode(data) {
     } else if (call.action === 'update' && input.engine === 'widget' && input.ref && typeof input.ref.id === 'string') {
       const p = docPayload(input.payload) || {};
       if (typeof p.code === 'string') code.set(input.ref.id, p.code);
+      else if (p.kind === 'draft-edit' && Array.isArray(p.edits) && code.has(input.ref.id)) {
+        // Quoted swaps in the code, each found once; all or none.
+        let next = code.get(input.ref.id);
+        for (const e of p.edits) {
+          const exact = e && e.quote && typeof e.quote.exact === 'string' ? e.quote.exact : '';
+          if (!exact || typeof e.replacement !== 'string' || next.split(exact).length !== 2) { next = null; break; }
+          next = next.replace(exact, () => e.replacement);
+        }
+        if (next !== null) code.set(input.ref.id, next);
+      }
     }
   }
   return code;
@@ -1836,13 +1860,21 @@ function renderClaudeDoc(d) {
 
 // Where text occurs in a document's source, in reading order: the Markdown around the placeholders
 // (outside them), and each written section at its placeholder. [{ section: null | name, at }]
-function docFindAll(d, text) {
+function docFindAll(d, text, plain) {
   const own = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
   const hits = [];
   const walk = (source, name, order, depth) => {
     const spans = Array.from(source.matchAll(DOC_PLACEHOLDER_RE));
-    for (let i = source.indexOf(text); i !== -1; i = source.indexOf(text, i + text.length)) {
-      if (!spans.some((s) => i < s.index + s[0].length && i + text.length > s.index)) hits.push({ order: [...order, i], at: i, section: name });
+    if (plain) {
+      const p = docPlainText(source);
+      for (let i = p.text.indexOf(text); i !== -1; i = p.text.indexOf(text, i + text.length)) {
+        const at = p.starts[i], end = p.ends[i + text.length - 1];
+        hits.push({ order: [...order, at], at, end, section: name, openStart: p.openAt(at), openEnd: p.openAt(end), clean: !p.marked(at, end) });
+      }
+    } else {
+      for (let i = source.indexOf(text); i !== -1; i = source.indexOf(text, i + text.length)) {
+        if (!spans.some((s) => i < s.index + s[0].length && i + text.length > s.index)) hits.push({ order: [...order, i], at: i, end: i + text.length, section: name });
+      }
     }
     for (const s of spans) {
       const child = name === null ? s[1] : `${name}/${s[1]}`;
@@ -1855,6 +1887,86 @@ function docFindAll(d, text) {
     return a.length - b.length;
   };
   return hits.sort((a, b) => before(a.order, b.order));
+}
+
+// The text a reader sees in a Docs section's Markdown, as a find-and-replace on claude.ai matches it:
+// emphasis, bold and code markers, a link's brackets and address, and backslash escapes left out; a
+// placeholder or image is one NUL, which no search text has. starts[i] and ends[i] are where plain
+// character i is in the Markdown (an escape starts at its backslash); openAt(pos) lists the markers
+// open at pos, outermost first, as { open, close } ('**', '*', '`', ... or a link's '[' and '](<url>)');
+// marked(from, to) says whether a marker lies in between. Emphasis ends at a blank line.
+function docPlainText(source) {
+  const chars = [], starts = [], ends = [], marks = [];  // marks: [{ at, open }] after each marker
+  let open = [], code = false, linkEnd = -1, linkLen = 0;
+  const push = (ch, s, e) => { chars.push(ch); starts.push(s); ends.push(e); };
+  const mark = (at) => marks.push({ at, open: open.slice() });
+  const word = (c) => !!c && /[\p{L}\p{N}]/u.test(c);
+  let i = 0;
+  while (i < source.length) {
+    const c = source[i];
+    if (code) {
+      if (c === '`') { open = open.filter((m) => m.open !== '`'); code = false; mark(i); i += 1; } else { push(c, i, i + 1); i += 1; }
+      continue;
+    }
+    if (i === linkEnd) { open = open.filter((m) => m.open !== '['); mark(i); i += linkLen; linkEnd = -1; continue; }
+    const rest = source.slice(i);
+    const placeholder = /^<\?claude block [A-Za-z0-9_]+\?>/.exec(rest) || /^!\[[^\]\n]*\]\([^)\n]*\)/.exec(rest);
+    if (placeholder) { push('\u0000', i, i + placeholder[0].length); i += placeholder[0].length; continue; }
+    if (c === '\\' && i + 1 < source.length && /[!-/:-@[-`{-~]/.test(source[i + 1])) { push(source[i + 1], i, i + 2); i += 2; continue; }
+    if (c === '`') { open.push({ open: '`', close: '`' }); code = true; mark(i); i += 1; continue; }
+    const link = linkEnd === -1 && c === '[' ? /^\[([^\]\n]*)\]\([^)\n]*\)/.exec(rest) : null;
+    if (link) {
+      linkEnd = i + 1 + link[1].length;
+      linkLen = link[0].length - 1 - link[1].length;
+      open.push({ open: '[', close: source.slice(linkEnd, linkEnd + linkLen) });
+      mark(i);
+      i += 1;
+      continue;
+    }
+    if (c === '*' || c === '_') {
+      let run = 1;
+      while (source[i + run] === c) run++;
+      const prev = source[i - 1], next = source[i + run];
+      const spaced = (!prev || /\s/.test(prev)) && (!next || /\s/.test(next));
+      if (spaced || (c === '_' && word(prev) && word(next))) { for (let k = 0; k < run; k++) push(c, i + k, i + k + 1); i += run; continue; }
+      const tok = run >= 2 ? c + c : c;
+      const at = open.map((m) => m.open).lastIndexOf(tok);
+      if (at !== -1) open.splice(at, 1); else open.push({ open: tok, close: tok });
+      mark(i);
+      i += tok.length;
+      continue;
+    }
+    if (c === '\n' && source[i + 1] === '\n' && open.length) { open = []; mark(i); }
+    push(c, i, i + 1);
+    i += 1;
+  }
+  const openAt = (pos) => {
+    let last = [];
+    for (const m of marks) { if (m.at < pos) last = m.open; else break; }
+    return last.slice();
+  };
+  const marked = (from, to) => marks.some((m) => m.at >= from && m.at < to);
+  return { text: chars.join(''), starts, ends, openAt, marked };
+}
+
+// source with hit's span replaced by content, which brings its own formatting, as on claude.ai. A
+// plain-text hit with markers inside closes the markers open where it starts and opens again those
+// open where it ends, so the text around it keeps its formatting (a link cut in two keeps its address
+// on both parts); a marker left with nothing inside is dropped.
+function docSwap(source, hit, content) {
+  if (!hit.openStart || hit.clean) return source.slice(0, hit.at) + content + source.slice(hit.end);
+  let before = source.slice(0, hit.at), after = source.slice(hit.end);
+  for (const m of hit.openStart.slice().reverse()) {
+    if (before.endsWith(m.open)) { before = before.slice(0, -m.open.length); continue; }
+    const ws = /\s*$/.exec(before)[0];
+    before = before.slice(0, before.length - ws.length) + m.close + ws;
+  }
+  for (const m of hit.openEnd.slice().reverse()) {
+    if (after.startsWith(m.close)) { after = after.slice(m.close.length); continue; }
+    const ws = /^\s*/.exec(after)[0];
+    after = ws + m.open + after.slice(ws.length);
+  }
+  return before + content + after;
 }
 
 // The pending block ids a Docs write's reply gives, in order, in full (a reply prints later ids short:
@@ -2048,11 +2160,13 @@ function applyDocOps(d, ops, ack) {
       && typeof docOpText(w, true) === 'string') {
       const content = docOpText(w, true);
       const nth = Number.isInteger(target.nth) && target.nth > 0 ? target.nth : 1;
-      const hit = docFindAll(d, target.text)[nth - 1];
-      if (!hit) { unreplayed = true; continue; }
-      const swap = (s) => s.slice(0, hit.at) + content + s.slice(hit.at + target.text.length);
-      if (hit.section === null) d.markdown = swap(d.markdown);
-      else d.contents[hit.section] = swap(d.contents[hit.section]);
+      // As written in the Markdown, else as read (claude.ai finds text across bold, italics and code).
+      const raw = docFindAll(d, target.text, false);
+      const hit = raw.length >= nth ? raw[nth - 1] : docFindAll(d, target.text, true)[nth - 1];
+      const next = hit ? docSwap(hit.section === null ? d.markdown : d.contents[hit.section], hit, content) : null;
+      if (next === null) { unreplayed = true; continue; }
+      if (hit.section === null) d.markdown = next;
+      else d.contents[hit.section] = next;
       changed = true;
     } else if (target && op.op === 'delete' && target.kind === 'blocks' && ids.length && ids.every((id) => typeof id === 'string')) {
       if (!docDeleteBlocks(d, ids)) { unreplayed = true; break; }
@@ -2264,7 +2378,7 @@ function extractArtifacts(data, errorCollector = null, index = null, replayed = 
               'str_replace_failed',
               basenameOf(path),
               `str_replace skipped: ${result.reason}`,
-              { path, note: 'The replacement could not be applied; the exported artifact may be missing this edit.' }
+              { path, note: 'The replacement could not be applied; the exported artifact may be missing this edit.', messageUuid: messages[mi].uuid }
             );
           }
         }
@@ -2296,7 +2410,7 @@ function extractArtifacts(data, errorCollector = null, index = null, replayed = 
               'str_replace_failed',
               name,
               `artifact update skipped: ${result.reason}`,
-              { path: key, note: 'The update could not be applied; the exported artifact may be missing this edit.' }
+              { path: key, note: 'The update could not be applied; the exported artifact may be missing this edit.', messageUuid: messages[mi].uuid }
             );
           }
         }
@@ -2307,7 +2421,7 @@ function extractArtifacts(data, errorCollector = null, index = null, replayed = 
           if (d.warned || !errorCollector) return;
           d.warned = true;
           errorCollector.addWarning('claude_doc_unreplayed', d.filename, message,
-            { path: key, note: d.url ? `Open the live document: ${d.url}` : 'Open the document on claude.ai.' });
+            { path: key, note: d.url ? `Open the live document: ${d.url}` : 'Open the document on claude.ai.', messageUuid: messages[mi].uuid });
         };
         const made = action === 'batch' ? claudeDocCreated(input, resultsById.get(block.id), block.id) : null;
         if (made) {
@@ -2349,6 +2463,8 @@ function extractArtifacts(data, errorCollector = null, index = null, replayed = 
             const anchor = payload.value.parent && payload.value.parent.anchor;
             d.comments.push({ anchor: anchor && anchor.text ? String(anchor.text) : '', body: payload.value.body });
             setContent(key, renderClaudeDoc(d), d.filename);
+          } else if (d && action === 'update' && input.engine === 'widget') {
+            // A diagram's code (docWidgetCode follows it); the text shows the diagram by its caption.
           } else if (d && action === 'update') {
             const { changed, unreplayed } = applyDocOps(d, payload.ops, leadingJson(resultText(resultsById.get(block.id))));
             if (changed) setContent(key, renderClaudeDoc(d), d.filename);
@@ -3483,7 +3599,7 @@ if (typeof module !== 'undefined' && module.exports) {
     artifactThumbsLine, ARTIFACTS_UNLISTED_HEADING, ARTIFACTS_NO_LIST, splitListedRows, artifactsIndexMd, artifactsIndexHtml,
     fixMojibake, isTextFile, zipSafeName, googleFilesOf, looksLikeCsv, attachmentExtension, attachmentName, viewerUploadKey, claudeDocsAction, isPublishTool, isArtifactTool, isArtifactPublish, artifactPublishReply, publishedReply, base58ToUuid, uuidToBase58, artifactsFromList, publishedPagesOf, artifactLinksOf, publishedSegment, versionAsOf, claudeDocKey, renderClaudeDoc, getMessageChain, failedToolUseIds, bashFailed, isBashTool, heredocPath, heredocBody, heredocMatches, HEREDOC_RE, heredocFiles, normalizeSandboxPath, commandCwds, resolveSandboxPath, resolveTouch, normalizedKeys, stripHeredocTabs, READ_FILE_TOOLS, isUnderFolder, literalCommands, sedSubstitution, applySedSubstitutions, literalSteps, pyStringLiteral, pythonSwapScript, applyPythonReplace, literalSwapCommand, commandTouches, looseCommands, writeFreeTouches, safeFileTitle, claudeDocCreated, docCompanions, docCompanionNote, docWidgetShots, docWidgetCode, docWidgetEmbeds, docDiagramPictures,
     WIDGET_CSS, isWidgetTool, widgetKey, widgetFile, webImagesOf, isImageResultTool, webImageKey, WEB_IMAGE_TYPES, webImageName, toolImagesOf, toolImageName,
-    extractArtifacts, extractUploadedFiles, extractPresentedFiles, extractDeliveredFiles, extractAttachedFiles, getModelName, buildViewerDeliveries, viewerProject, chatHealth, KNOWN_BLOCK_TYPES, viewerFlags, warningsFromReport, OPENABLE_EXTENSIONS, openableName,
+    extractArtifacts, extractUploadedFiles, extractPresentedFiles, extractDeliveredFiles, extractAttachedFiles, getModelName, buildViewerDeliveries, viewerProject, chatHealth, KNOWN_BLOCK_TYPES, viewerFlags, viewerFlagFrom, warningsFromReport, OPENABLE_EXTENSIONS, openableName,
     publishedStart, isPublishedText, publishedNeedsRuntime, DESIGN_CANVAS_PATH, previewRank, PREVIEW_ITEM_MAX, PREVIEW_TOTAL_MAX, PREVIEW_IMAGE_TYPES, previewKind, CLAUDE_DOCS_TYPE, isClaudeDocsArtifact, isSharedArtifact, artifactForeign,
     artifactFileKind, artifactStartKind, artifactView,
     sessionShortId, promptKind, sessionImages, sessionTranscriptMd, sessionReadmeMd,

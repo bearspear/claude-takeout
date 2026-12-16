@@ -425,6 +425,12 @@ See [USAGE.md](USAGE.md) for full CLI documentation, and [docs/WASM_REPLAY_APPRO
 
 ## Changelog
 
+### v1.27.1
+
+- **The viewer looks like claude.ai today** - `viewer.html` follows claude.ai's current look: a white page (near black in dark mode) with neutral greys, Claude's replies in a 15px serif with claude.ai's line spacing, paragraph and heading gaps, list indents, blue links, plain inline code, full-width tables, and claude.ai's prompt bubbles and column width. It uses claude.ai's own fonts when they are installed on the computer, and otherwise Charter or Georgia. Archives made before keep the look they were made with.
+- **Fewer Claude Docs warnings** - When Claude corrected text in a Claude Doc with find-and-replace across bold, italics or a link, the export now makes the same change; it used to look for the text with its formatting marks and warn. Edits to a diagram's code no longer warn either, since the document shows the diagram by its caption.
+- **May not match only where it applies** - When an edit couldn't be rebuilt, the viewer now shows **May not match** only on the versions made from that edit on. Earlier versions match the chat and carry no badge.
+
 ### v1.27.0
 
 - **Google Docs, Sheets and Slides a chat made are saved** - When Claude made or edited a Google Doc, Sheet or Slides file through claude.ai's Google connectors, the export now downloads it from Google, as it is now, into `google/`, using your Google sign-in in Chrome, and the README links it on Google. By default Docs come as DOCX, PDF and Markdown, Sheets as XLSX and PDF, Slides as PPTX and PDF; **Settings > Google files** picks other formats (ODT, TXT, ODS, ODP) or none. In the viewer each one is a card after the step that last changed it: it opens as its PDF in the side panel, with links to every saved format and to the file on Google. It uses the same permission as web images, now called **Web images, card pictures and Google files** in Settings. A file Google won't hand over is a warning with its link. Files Claude only found in a search are not saved.
