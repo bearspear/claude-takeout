@@ -1050,3 +1050,46 @@ test('a failed session request answers with a code only', async () => {
   assert.strictEqual(h.urls.length, 4);
   assert.ok(!/http|claude\.ai/i.test(res.error.replace('HTTP', '')));
 });
+
+// ---- apiGet: one claude.ai API GET made in the tab for the panel (v1.27.3) ----
+function apiGetHarness(answer) {
+  const urls = [];
+  let onMessage;
+  vm.runInNewContext(fs.readFileSync(path.join(REPO, 'content.js'), 'utf8'), {
+    window: { addEventListener() {}, location: {} }, console: { log() {} }, setTimeout, URL, String, Error, Promise,
+    document: { createElement: () => ({}), head: { appendChild() {} }, cookie: '' },
+    FileReader: class { readAsDataURL(blob) { this.result = `data:${blob.type};base64,${Buffer.from(blob.bytes).toString('base64')}`; this.onload(); } },
+    fetch: async (url, opts) => { urls.push({ url, opts }); return answer(url); },
+    chrome: {
+      runtime: { id: 'x', getURL: (p) => p, lastError: null, onMessage: { addListener: (f) => { onMessage = f; } } },
+      storage: { local: { set() {}, remove() {}, get: (k, cb) => cb({}) } },
+    },
+  });
+  return { urls, send: (msg) => new Promise((r) => { if (onMessage(msg, {}, (x) => r(JSON.parse(JSON.stringify(x)))) !== true) r('not async'); }) };
+}
+const apiBlob = (text, type, size) => ({ ok: true, status: 200, headers: { get: () => type }, blob: async () => ({ bytes: Buffer.from(text), type, size: size ?? text.length }) });
+
+test('apiGet fetches a claude.ai API address with the tab\'s sign-in and answers with the bytes', async () => {
+  const h = apiGetHarness(() => apiBlob('%PDF-1', 'application/pdf'));
+  const url = 'https://claude.ai/api/organizations/o/files/f/contents';
+  assert.deepStrictEqual(await h.send({ action: 'apiGet', url }), { ok: true, status: 200, contentType: 'application/pdf', base64: Buffer.from('%PDF-1').toString('base64') });
+  assert.strictEqual(h.urls.length, 1);
+  assert.strictEqual(h.urls[0].url, url);
+  assert.strictEqual(h.urls[0].opts.credentials, 'include');
+  assert.strictEqual(h.urls[0].opts.method, undefined);
+});
+
+test('apiGet fetches nothing but https://claude.ai/api/', async () => {
+  const h = apiGetHarness(() => apiBlob('x', 'text/plain'));
+  for (const url of ['https://example.com/api/x', 'http://claude.ai/api/x', 'https://claude.ai/chat/x', 'https://claude.ai.evil.com/api/x',
+    'https://claude.ai@evil.com/api/x', 'https://user:pw@claude.ai/api/x', '/api/x', 'chrome-extension://x/api/', '', null, {}]) {
+    assert.deepStrictEqual(await h.send({ action: 'apiGet', url }), { error: 'bad address' }, String(url));
+  }
+  assert.strictEqual(h.urls.length, 0);
+});
+
+test('apiGet answers a failure with its status only, and refuses a body over its cap', async () => {
+  assert.deepStrictEqual(await apiGetHarness(() => ({ ok: false, status: 404 })).send({ action: 'apiGet', url: 'https://claude.ai/api/x' }), { ok: false, status: 404 });
+  assert.deepStrictEqual(await apiGetHarness(() => { throw new Error('offline https://claude.ai/secret'); }).send({ action: 'apiGet', url: 'https://claude.ai/api/x' }), { error: 'network' });
+  assert.deepStrictEqual(await apiGetHarness(() => apiBlob('x', 'text/plain', 32 * 1024 * 1024 + 1)).send({ action: 'apiGet', url: 'https://claude.ai/api/x' }), { error: 'too large', status: 200 });
+});

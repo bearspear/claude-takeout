@@ -193,6 +193,8 @@ Text pasted into a prompt arrives with its text in `extracted_content`. `extract
 
 If all fail, `extractBlobContent` looks for a full read of that file in the chat: a `Read` without offset or limit, or a `view` without `view_range` whose header names the file (the sandbox may have replaced odd characters with `_`). It rebuilds the text by stripping the line numbers. Directory listings and partial reads are never used. A file Claude never read and that the API no longer serves is lost; it is recorded as an `upload` error.
 
+Each of these requests, like the project ones (`ensureProjectName`, `fetchProjectDocs`, `fetchProjectFileList`) and the images Claude looked at (`saveToolImages`), goes through `claudeFetch` (v1.27.3). The panel asks claude.ai itself first. In some browsers that request doesn't carry the tab's sign-in (cookies kept from extension pages, or a window with its own cookies), and claude.ai answers 404 for a file that opens in the tab. So after a 401, 403, 404 or a network error, `claudeFetch` asks once more through the claude.ai tab: `content.js`'s `apiGet` makes the GET there, only for an address under `https://claude.ai/api/`, and answers with the bytes as base64 (up to 32 MiB; a failure answers with its status only). The route that works is kept (`apiRoute`): after one request the tab saved, the tab is asked first and the panel only when the tab gives no usable answer; after one the panel got itself, the tab is never asked, so a file that is really gone costs no second round of requests. `errors.txt` lists each URL once, with the last answer.
+
 Binary files keep their bytes. `isTextFile` decides by extension, and only text files are decoded. Decoding a PDF as text destroys it.
 
 ### Sandbox paths inside artifacts
